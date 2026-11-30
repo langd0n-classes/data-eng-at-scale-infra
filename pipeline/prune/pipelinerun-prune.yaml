@@ -1,13 +1,14 @@
 # PipelineRun pruner — namespace-scoped
 #
 # Why: a PipelineRun that uses a volumeClaimTemplate workspace keeps its PVC until
-# the PipelineRun is deleted. On the OVH cluster every PVC is a Cinder volume and
-# the cluster allows at most 40. Finished runs left in place use up that limit and
+# the PipelineRun is deleted. On OVH every PVC is a Cinder volume, and the OVH
+# project's volume quota is 40. Finished runs left in place use up that quota and
 # new PVCs then fail with VolumeLimitExceeded.
 #
 # What: every hour, delete PipelineRuns in this namespace that have a completionTime
 # older than KEEP_HOURS (default 24). Running PipelineRuns have no completionTime
-# and are never deleted. Tekton deletes the workspace PVC with the PipelineRun.
+# and are never deleted. Kubernetes garbage collection then deletes the workspace
+# PVC, which the PipelineRun owns.
 #
 # Deleting a PipelineRun also deletes its TaskRuns, their pods, and the pod logs.
 #
@@ -63,7 +64,8 @@ metadata:
     component: prune
 data:
   prune.py: |
-    import json, os, ssl, sys, time, urllib.error, urllib.parse, urllib.request
+    import http.client, json, os, ssl, sys, time
+    import urllib.error, urllib.parse, urllib.request
     from datetime import datetime, timedelta, timezone
 
     SA = "/var/run/secrets/kubernetes.io/serviceaccount/"
@@ -88,22 +90,30 @@ data:
             except urllib.error.HTTPError as e:
                 if e.code not in TRANSIENT or attempt == 2:
                     raise
-            except (urllib.error.URLError, TimeoutError):
+            except (OSError, http.client.HTTPException, ValueError):
+                # Connection, timeout, reset, or truncated response.
                 if attempt == 2:
                     raise
             time.sleep(2 ** attempt)
 
     def list_runs():
-        token_ = ""
-        while True:
-            q = {"limit": "100"}
-            if token_:
-                q["continue"] = token_
-            page = call("GET", base + "?" + urllib.parse.urlencode(q))
-            yield from page["items"]
-            token_ = page.get("metadata", {}).get("continue", "")
-            if not token_:
-                return
+        # Read every page before deleting, so a slow delete batch cannot
+        # expire the continue token. Restart the listing if it expires (410).
+        for attempt in range(3):
+            items, cont = [], ""
+            try:
+                while True:
+                    q = {"limit": "100"}
+                    if cont:
+                        q["continue"] = cont
+                    page = call("GET", base + "?" + urllib.parse.urlencode(q))
+                    items.extend(page["items"])
+                    cont = page.get("metadata", {}).get("continue", "")
+                    if not cont:
+                        return items
+            except urllib.error.HTTPError as e:
+                if e.code != 410 or attempt == 2:
+                    raise
 
     cutoff = datetime.now(timezone.utc) - timedelta(
         hours=float(os.environ.get("KEEP_HOURS", "24")))
@@ -137,7 +147,7 @@ data:
             else:
                 failed += 1
                 print("FAILED", name, e.code, e.reason, file=sys.stderr)
-        except (urllib.error.URLError, TimeoutError) as e:
+        except (OSError, http.client.HTTPException, ValueError) as e:
             failed += 1
             print("FAILED", name, e, file=sys.stderr)
     print("pipelineruns deleted:", deleted, "already gone:", gone,

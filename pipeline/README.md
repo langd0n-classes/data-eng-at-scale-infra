@@ -255,7 +255,7 @@ tkn pipelinerun logs --last -f -n ${INFRA_NAMESPACE}
 
 ## PipelineRun Pruning
 
-Each PipelineRun that uses a `volumeClaimTemplate` workspace (`shared-data`, `source`) creates a PVC. Tekton deletes that PVC only when the PipelineRun is deleted. On the OVH cluster every PVC is a Cinder volume, and the OVH project allows at most 40. Finished runs that stay in the cluster use up that limit, and new PVCs then fail with `VolumeLimitExceeded`.
+Each PipelineRun that uses a `volumeClaimTemplate` workspace (`shared-data`, `source`) creates a PVC. The PipelineRun owns that PVC, so Kubernetes garbage collection deletes the PVC only when the PipelineRun is deleted. On OVH every PVC is a Cinder volume, and the OVH project's volume quota is 40. Finished runs that stay in the cluster use up that limit, and new PVCs then fail with `VolumeLimitExceeded`.
 
 `pipeline/prune/pipelinerun-prune.yaml` installs a CronJob, `pipelinerun-prune`, with a ServiceAccount and a Role that allows only `list` and `delete` on `pipelineruns`.
 
@@ -264,14 +264,14 @@ Each PipelineRun that uses a `volumeClaimTemplate` workspace (`shared-data`, `so
 - **Test:** set `DRY_RUN` to `true` in the CronJob to list what it would delete without deleting.
 - **Scope:** the namespace you install it in. Install it only in staff namespaces. In a team namespace it deletes the team's run history and logs.
 
-Install it in `${INFRA_NAMESPACE}`, or in named namespaces:
+`apply-prune.sh` installs it only in `INFRA_NAMESPACE` and the namespaces listed in `PRUNE_ALLOWED_NAMESPACES` in `config.env`:
 
 ```bash
-bash pipeline/prune/apply-prune.sh              # INFRA_NAMESPACE from config.env
-bash pipeline/prune/apply-prune.sh team-00      # named namespaces only
+bash pipeline/prune/apply-prune.sh              # INFRA_NAMESPACE
+bash pipeline/prune/apply-prune.sh team-00      # a namespace in PRUNE_ALLOWED_NAMESPACES
 ```
 
-`apply-prune.sh` refuses to replace a `pipelinerun-prune` CronJob that it did not install, unless you pass `--replace`. On OpenShift it removes `runAsUser`, so the restricted SCC assigns the UID.
+It refuses to replace a `pipelinerun-prune` CronJob that it did not install, unless you pass `--replace`. On OpenShift it removes `runAsUser`, so the restricted SCC assigns the UID. If it cannot query the API to detect OpenShift, it stops; set `PRUNE_PLATFORM` to `openshift` or `kubernetes` to skip detection.
 
 ---
 
