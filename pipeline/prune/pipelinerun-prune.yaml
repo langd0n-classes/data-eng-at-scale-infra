@@ -1,0 +1,206 @@
+# PipelineRun pruner — namespace-scoped
+#
+# Why: a PipelineRun that uses a volumeClaimTemplate workspace keeps its PVC until
+# the PipelineRun is deleted. On OVH every PVC is a Cinder volume, and the OVH
+# project's volume quota is 40. Finished runs left in place use up that quota and
+# new PVCs then fail with VolumeLimitExceeded.
+#
+# What: every hour, delete PipelineRuns in this namespace that have a completionTime
+# older than KEEP_HOURS (default 24). Running PipelineRuns have no completionTime
+# and are never deleted. Kubernetes garbage collection then deletes the workspace
+# PVC, which the PipelineRun owns.
+#
+# Deleting a PipelineRun also deletes its TaskRuns, their pods, and the pod logs.
+#
+# Install with pipeline/prune/apply-prune.sh. It sets the namespace and removes
+# runAsUser on OpenShift, where the restricted SCC assigns the UID.
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pipelinerun-prune
+  labels:
+    app: tekton-pipeline
+    component: prune
+automountServiceAccountToken: true
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pipelinerun-prune
+  labels:
+    app: tekton-pipeline
+    component: prune
+rules:
+  - apiGroups: ["tekton.dev"]
+    resources: ["pipelineruns"]
+    verbs: ["list", "delete"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipelinerun-prune
+  labels:
+    app: tekton-pipeline
+    component: prune
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pipelinerun-prune
+subjects:
+  - kind: ServiceAccount
+    name: pipelinerun-prune
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pipelinerun-prune
+  labels:
+    app: tekton-pipeline
+    component: prune
+data:
+  prune.py: |
+    import http.client, json, os, ssl, sys, time
+    import urllib.error, urllib.parse, urllib.request
+    from datetime import datetime, timedelta, timezone
+
+    SA = "/var/run/secrets/kubernetes.io/serviceaccount/"
+    ns = open(SA + "namespace").read().strip()
+    token = open(SA + "token").read().strip()
+    ctx = ssl.create_default_context(cafile=SA + "ca.crt")
+    base = ("https://kubernetes.default.svc/apis/tekton.dev/v1/namespaces/"
+            + ns + "/pipelineruns")
+    TRANSIENT = {429, 500, 502, 503, 504}
+
+    def call(method, url, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Authorization": "Bearer " + token}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        for attempt in range(3):
+            req = urllib.request.Request(url, data=data, method=method,
+                                         headers=headers)
+            try:
+                with urllib.request.urlopen(req, context=ctx, timeout=30) as r:
+                    return json.load(r)
+            except urllib.error.HTTPError as e:
+                if e.code not in TRANSIENT or attempt == 2:
+                    raise
+            except (OSError, http.client.HTTPException, ValueError):
+                # Connection, timeout, reset, or truncated response.
+                if attempt == 2:
+                    raise
+            time.sleep(2 ** attempt)
+
+    def list_runs():
+        # Read every page before deleting, so a slow delete batch cannot
+        # expire the continue token. Restart the listing if it expires (410).
+        for attempt in range(3):
+            items, cont = [], ""
+            try:
+                while True:
+                    q = {"limit": "100"}
+                    if cont:
+                        q["continue"] = cont
+                    page = call("GET", base + "?" + urllib.parse.urlencode(q))
+                    items.extend(page["items"])
+                    cont = page.get("metadata", {}).get("continue", "")
+                    if not cont:
+                        return items
+            except urllib.error.HTTPError as e:
+                if e.code != 410 or attempt == 2:
+                    raise
+
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        hours=float(os.environ.get("KEEP_HOURS", "24")))
+    dry = os.environ.get("DRY_RUN", "") == "true"
+    deleted = would = kept = gone = failed = 0
+    for run in list_runs():
+        name, uid = run["metadata"]["name"], run["metadata"]["uid"]
+        done = run.get("status", {}).get("completionTime")
+        if not done or datetime.fromisoformat(
+                done.replace("Z", "+00:00")) >= cutoff:
+            kept += 1
+            continue
+        if dry:
+            would += 1
+            print("would delete", name)
+            continue
+        # The UID precondition makes the API refuse the delete (409) if a new
+        # run with the same name replaced the listed one.
+        body = {"propagationPolicy": "Background",
+                "preconditions": {"uid": uid}}
+        try:
+            call("DELETE", base + "/" + name, body)
+            deleted += 1
+            print("deleted", name)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                gone += 1
+            elif e.code == 409:
+                kept += 1
+                print("skipped", name, "(replaced since listing)")
+            else:
+                failed += 1
+                print("FAILED", name, e.code, e.reason, file=sys.stderr)
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            failed += 1
+            print("FAILED", name, e, file=sys.stderr)
+    print("pipelineruns deleted:", deleted, "would delete:", would,
+          "already gone:", gone, "kept:", kept, "failed:", failed)
+    sys.exit(1 if failed else 0)
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: pipelinerun-prune
+  labels:
+    app: tekton-pipeline
+    component: prune
+spec:
+  schedule: "50 * * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 900
+      backoffLimit: 0
+      ttlSecondsAfterFinished: 86400
+      template:
+        spec:
+          serviceAccountName: pipelinerun-prune
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: prune
+              image: docker.io/library/python:3.12.16-slim@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217
+              command: ["python", "-u", "/prune/prune.py"]
+              env:
+                - name: KEEP_HOURS
+                  value: "24"
+                - name: DRY_RUN
+                  value: "false"
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+                runAsUser: 10001
+              resources:
+                requests: {cpu: 10m, memory: 32Mi}
+                limits: {cpu: 200m, memory: 128Mi}
+              volumeMounts:
+                - name: prune
+                  mountPath: /prune
+          volumes:
+            - name: prune
+              configMap:
+                name: pipelinerun-prune

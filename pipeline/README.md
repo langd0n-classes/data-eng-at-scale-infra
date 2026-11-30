@@ -253,6 +253,30 @@ tkn pipelinerun logs --last -f -n ${INFRA_NAMESPACE}
 
 ---
 
+## PipelineRun Pruning
+
+Each PipelineRun that uses a `volumeClaimTemplate` workspace (`shared-data`, `source`) creates a PVC. The PipelineRun owns that PVC, so Kubernetes garbage collection deletes the PVC only when the PipelineRun is deleted. On OVH every PVC is a Cinder volume, and the OVH project's volume quota is 40. Finished runs that stay in the cluster use up that limit, and new PVCs then fail with `VolumeLimitExceeded`.
+
+`pipeline/prune/pipelinerun-prune.yaml` installs a CronJob, `pipelinerun-prune`, with a ServiceAccount and a Role that allows only `list` and `delete` on `pipelineruns`.
+
+- **What:** deletes PipelineRuns that have a `completionTime` (succeeded, failed, or cancelled). Kubernetes then deletes their workspace PVCs, TaskRuns, pods, and pod logs. Runs that are still running are kept.
+- **When:** every hour at minute 50 (UTC). A run is deleted when it finished more than `KEEP_HOURS` (24) hours ago.
+- **Test:** set `DRY_RUN` to `"true"` in `pipelinerun-prune.yaml` before you install it. The job then lists what it would delete and deletes nothing.
+- **Scope:** the namespace you install it in. Install it only in staff namespaces. In a team namespace it deletes the team's run history and logs.
+
+`apply-prune.sh` installs it only in `INFRA_NAMESPACE` and the namespaces listed in `PRUNE_ALLOWED_NAMESPACES` in `config.env`:
+
+```bash
+bash pipeline/prune/apply-prune.sh              # INFRA_NAMESPACE
+bash pipeline/prune/apply-prune.sh team-00      # a namespace in PRUNE_ALLOWED_NAMESPACES
+```
+
+It refuses to replace a `pipelinerun-prune` CronJob that it did not install, unless you pass `--replace`. On OpenShift it removes `runAsUser`, so the restricted SCC assigns the UID. If it cannot query the API to detect OpenShift, it stops; set `PRUNE_PLATFORM` to `openshift` or `kubernetes` to skip detection.
+
+Known limit: the ownership check and the update are two separate API calls. If someone replaces the `pipelinerun-prune` CronJob between them, `apply-prune.sh` overwrites the replacement. Do not run two installers against the same namespace at once.
+
+---
+
 ## Directory Structure
 
 ```
@@ -261,6 +285,9 @@ pipeline/
 ├── ops.sh                Day-to-day surgical fixes via raw oc (no Tekton)
 ├── lib/
 │   └── common.sh         Shared helpers sourced by both setup.sh and ops.sh
+├── prune/
+│   ├── pipelinerun-prune.yaml   CronJob + RBAC that deletes finished PipelineRuns
+│   └── apply-prune.sh           Install the pruner in named namespaces
 ├── rbac/
 │   ├── 01-serviceaccount.yaml
 │   ├── 02-clusterrolebinding.yaml       dedicated clusters (cluster-admin)
