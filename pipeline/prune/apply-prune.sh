@@ -70,6 +70,11 @@ case "$platform" in
   *) echo "PRUNE_PLATFORM must be openshift or kubernetes" >&2; exit 1 ;;
 esac
 
+# Split the manifest: the CronJob is the document with "kind: CronJob".
+SUPPORT="$(awk 'BEGIN{RS="\n---\n"; ORS="\n---\n"} !/\nkind: CronJob\n/' <<< "$RENDERED")"
+CRONJOB="$(awk 'BEGIN{RS="\n---\n"} /\nkind: CronJob\n/' <<< "$RENDERED")"
+[[ -n "$CRONJOB" ]] || { echo "No CronJob found in ${MANIFEST}" >&2; exit 1; }
+
 failed=()
 for ns in "${NAMESPACES[@]}"; do
   echo "pipelinerun-prune -> ${ns} (deletes finished PipelineRuns, their TaskRuns, pods, and logs)"
@@ -81,18 +86,18 @@ for ns in "${NAMESPACES[@]}"; do
     failed+=("$ns")
     continue
   fi
-  if [[ -z "$owner" ]]; then
-    # create, not apply: it fails if another installer created the objects
-    # since the lookup.
-    verb=create
-  elif [[ "$owner" == "pipelinerun-prune/prune" || "$REPLACE" == "true" ]]; then
-    verb=apply
-  else
+  if [[ -n "$owner" && "$owner" != "pipelinerun-prune/prune" && "$REPLACE" != "true" ]]; then
     echo "  skipped: ${ns} already has a pipelinerun-prune CronJob from another source; use --replace" >&2
     failed+=("$ns")
     continue
   fi
-  if ! "${CLI_CMD[@]}" "$verb" ${DRY[@]+"${DRY[@]}"} -n "$ns" -f - <<< "$RENDERED"; then
+  # Apply the supporting objects (safe to repeat after a partial install).
+  # Create the CronJob when it is absent, so a concurrent install fails
+  # instead of being overwritten; apply it when it is ours or with --replace.
+  verb=apply
+  [[ -z "$owner" ]] && verb=create
+  if ! "${CLI_CMD[@]}" apply ${DRY[@]+"${DRY[@]}"} -n "$ns" -f - <<< "$SUPPORT" \
+      || ! "${CLI_CMD[@]}" "$verb" ${DRY[@]+"${DRY[@]}"} -n "$ns" -f - <<< "$CRONJOB"; then
     failed+=("$ns")
   fi
 done
