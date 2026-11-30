@@ -9,12 +9,10 @@
 # older than KEEP_HOURS (default 24). Running PipelineRuns have no completionTime
 # and are never deleted. Tekton deletes the workspace PVC with the PipelineRun.
 #
-# Namespace comes from `-n`; nothing is substituted. Apply with:
-#   oc apply -n <namespace> -f pipeline/prune/pipelinerun-prune.yaml
-# or use pipeline/prune/apply-prune.sh.
+# Deleting a PipelineRun also deletes its TaskRuns, their pods, and the pod logs.
 #
-# Kubernetes UID note: runAsUser 10001 suits plain Kubernetes. On OpenShift, remove
-# runAsUser so the restricted SCC assigns a UID from the namespace range.
+# Install with pipeline/prune/apply-prune.sh. It sets the namespace and removes
+# runAsUser on OpenShift, where the restricted SCC assigns the UID.
 
 ---
 apiVersion: v1
@@ -65,7 +63,7 @@ metadata:
     component: prune
 data:
   prune.py: |
-    import json, os, ssl, urllib.request
+    import json, os, ssl, sys, time, urllib.error, urllib.parse, urllib.request
     from datetime import datetime, timedelta, timezone
 
     SA = "/var/run/secrets/kubernetes.io/serviceaccount/"
@@ -74,26 +72,77 @@ data:
     ctx = ssl.create_default_context(cafile=SA + "ca.crt")
     base = ("https://kubernetes.default.svc/apis/tekton.dev/v1/namespaces/"
             + ns + "/pipelineruns")
+    TRANSIENT = {429, 500, 502, 503, 504}
 
-    def call(method, url):
-        req = urllib.request.Request(
-            url, method=method, headers={"Authorization": "Bearer " + token})
-        with urllib.request.urlopen(req, context=ctx) as r:
-            return json.load(r)
+    def call(method, url, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Authorization": "Bearer " + token}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        for attempt in range(3):
+            req = urllib.request.Request(url, data=data, method=method,
+                                         headers=headers)
+            try:
+                with urllib.request.urlopen(req, context=ctx, timeout=30) as r:
+                    return json.load(r)
+            except urllib.error.HTTPError as e:
+                if e.code not in TRANSIENT or attempt == 2:
+                    raise
+            except (urllib.error.URLError, TimeoutError):
+                if attempt == 2:
+                    raise
+            time.sleep(2 ** attempt)
+
+    def list_runs():
+        token_ = ""
+        while True:
+            q = {"limit": "100"}
+            if token_:
+                q["continue"] = token_
+            page = call("GET", base + "?" + urllib.parse.urlencode(q))
+            yield from page["items"]
+            token_ = page.get("metadata", {}).get("continue", "")
+            if not token_:
+                return
 
     cutoff = datetime.now(timezone.utc) - timedelta(
         hours=float(os.environ.get("KEEP_HOURS", "24")))
-    deleted = kept = 0
-    for run in call("GET", base)["items"]:
+    dry = os.environ.get("DRY_RUN", "") == "true"
+    deleted = kept = gone = failed = 0
+    for run in list_runs():
+        name, uid = run["metadata"]["name"], run["metadata"]["uid"]
         done = run.get("status", {}).get("completionTime")
-        if done and datetime.fromisoformat(done.replace("Z", "+00:00")) < cutoff:
-            call("DELETE", base + "/" + run["metadata"]["name"]
-                 + "?propagationPolicy=Background")
-            deleted += 1
-        else:
+        if not done or datetime.fromisoformat(
+                done.replace("Z", "+00:00")) >= cutoff:
             kept += 1
-    print("pipelineruns deleted:", deleted, "kept:", kept)
-
+            continue
+        if dry:
+            deleted += 1
+            print("would delete", name)
+            continue
+        # The UID precondition makes the API refuse the delete (409) if a new
+        # run with the same name replaced the listed one.
+        body = {"propagationPolicy": "Background",
+                "preconditions": {"uid": uid}}
+        try:
+            call("DELETE", base + "/" + name, body)
+            deleted += 1
+            print("deleted", name)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                gone += 1
+            elif e.code == 409:
+                kept += 1
+                print("skipped", name, "(replaced since listing)")
+            else:
+                failed += 1
+                print("FAILED", name, e.code, e.reason, file=sys.stderr)
+        except (urllib.error.URLError, TimeoutError) as e:
+            failed += 1
+            print("FAILED", name, e, file=sys.stderr)
+    print("pipelineruns deleted:", deleted, "already gone:", gone,
+          "kept:", kept, "failed:", failed)
+    sys.exit(1 if failed else 0)
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -110,7 +159,7 @@ spec:
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
-      activeDeadlineSeconds: 300
+      activeDeadlineSeconds: 900
       backoffLimit: 0
       ttlSecondsAfterFinished: 86400
       template:
@@ -123,11 +172,13 @@ spec:
               type: RuntimeDefault
           containers:
             - name: prune
-              image: docker.io/library/python:3.12-slim
+              image: docker.io/library/python:3.12.16-slim@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217
               command: ["python", "-u", "/prune/prune.py"]
               env:
                 - name: KEEP_HOURS
                   value: "24"
+                - name: DRY_RUN
+                  value: "false"
               securityContext:
                 allowPrivilegeEscalation: false
                 capabilities:

@@ -200,13 +200,6 @@ else
   info "Step 5 — Tasks/pipelines (skipped)"
 fi
 
-# ── Step 5b2: PipelineRun pruner (keeps Cinder volume count under the OVH limit) ─
-if [[ "$SKIP_TASKS" == "false" ]]; then
-  info "Step 5b2 — Applying PipelineRun pruner to ${INFRA_NAMESPACE}..."
-  run "oc apply -n '${INFRA_NAMESPACE}' -f '${SCRIPT_DIR}/prune/pipelinerun-prune.yaml'"
-  ok "pipelinerun-prune CronJob applied (deletes runs finished >24h ago)"
-fi
-
 # ── Step 5c: Write team-registry ConfigMap + team-passwords Secret ─────────────
 _write_team_registry() {
   info "Step 5c — Writing team-registry ConfigMap..."
