@@ -1,0 +1,145 @@
+# PipelineRun pruner — namespace-scoped
+#
+# Why: a PipelineRun that uses a volumeClaimTemplate workspace keeps its PVC until
+# the PipelineRun is deleted. On the OVH cluster every PVC is a Cinder volume and
+# the cluster allows at most 40. Finished runs left in place use up that limit and
+# new PVCs then fail with VolumeLimitExceeded.
+#
+# What: every hour, delete PipelineRuns in this namespace that have a completionTime
+# older than KEEP_HOURS (default 24). Running PipelineRuns have no completionTime
+# and are never deleted. Tekton deletes the workspace PVC with the PipelineRun.
+#
+# Namespace comes from `-n`; nothing is substituted. Apply with:
+#   oc apply -n <namespace> -f pipeline/prune/pipelinerun-prune.yaml
+# or use pipeline/prune/apply-prune.sh.
+#
+# Kubernetes UID note: runAsUser 10001 suits plain Kubernetes. On OpenShift, remove
+# runAsUser so the restricted SCC assigns a UID from the namespace range.
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pipelinerun-prune
+  labels:
+    app: tekton-pipeline
+    component: prune
+automountServiceAccountToken: true
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pipelinerun-prune
+  labels:
+    app: tekton-pipeline
+    component: prune
+rules:
+  - apiGroups: ["tekton.dev"]
+    resources: ["pipelineruns"]
+    verbs: ["list", "delete"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pipelinerun-prune
+  labels:
+    app: tekton-pipeline
+    component: prune
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pipelinerun-prune
+subjects:
+  - kind: ServiceAccount
+    name: pipelinerun-prune
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pipelinerun-prune
+  labels:
+    app: tekton-pipeline
+    component: prune
+data:
+  prune.py: |
+    import json, os, ssl, urllib.request
+    from datetime import datetime, timedelta, timezone
+
+    SA = "/var/run/secrets/kubernetes.io/serviceaccount/"
+    ns = open(SA + "namespace").read().strip()
+    token = open(SA + "token").read().strip()
+    ctx = ssl.create_default_context(cafile=SA + "ca.crt")
+    base = ("https://kubernetes.default.svc/apis/tekton.dev/v1/namespaces/"
+            + ns + "/pipelineruns")
+
+    def call(method, url):
+        req = urllib.request.Request(
+            url, method=method, headers={"Authorization": "Bearer " + token})
+        with urllib.request.urlopen(req, context=ctx) as r:
+            return json.load(r)
+
+    cutoff = datetime.now(timezone.utc) - timedelta(
+        hours=float(os.environ.get("KEEP_HOURS", "24")))
+    deleted = kept = 0
+    for run in call("GET", base)["items"]:
+        done = run.get("status", {}).get("completionTime")
+        if done and datetime.fromisoformat(done.replace("Z", "+00:00")) < cutoff:
+            call("DELETE", base + "/" + run["metadata"]["name"]
+                 + "?propagationPolicy=Background")
+            deleted += 1
+        else:
+            kept += 1
+    print("pipelineruns deleted:", deleted, "kept:", kept)
+
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: pipelinerun-prune
+  labels:
+    app: tekton-pipeline
+    component: prune
+spec:
+  schedule: "50 * * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 300
+      backoffLimit: 0
+      ttlSecondsAfterFinished: 86400
+      template:
+        spec:
+          serviceAccountName: pipelinerun-prune
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: prune
+              image: docker.io/library/python:3.12-slim
+              command: ["python", "-u", "/prune/prune.py"]
+              env:
+                - name: KEEP_HOURS
+                  value: "24"
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+                runAsUser: 10001
+              resources:
+                requests: {cpu: 10m, memory: 32Mi}
+                limits: {cpu: 200m, memory: 128Mi}
+              volumeMounts:
+                - name: prune
+                  mountPath: /prune
+          volumes:
+            - name: prune
+              configMap:
+                name: pipelinerun-prune

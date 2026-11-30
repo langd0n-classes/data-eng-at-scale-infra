@@ -253,6 +253,32 @@ tkn pipelinerun logs --last -f -n ${INFRA_NAMESPACE}
 
 ---
 
+## PipelineRun Pruning
+
+Each PipelineRun that uses a `volumeClaimTemplate` workspace (`shared-data`, `source`) creates a PVC. Tekton deletes that PVC only when the PipelineRun is deleted. On the OVH cluster every PVC is a Cinder volume, and the cluster allows at most 40. Finished runs that stay in the cluster use up that limit, and new team PVCs then fail with `VolumeLimitExceeded`.
+
+`pipeline/prune/pipelinerun-prune.yaml` installs a CronJob, `pipelinerun-prune`, with a ServiceAccount and a Role that allows only `list` and `delete` on `pipelineruns`.
+
+- **What:** deletes PipelineRuns that have a `completionTime` (succeeded, failed, or cancelled). Tekton then deletes their workspace PVCs. Runs that are still running are kept.
+- **When:** every hour at minute 50 (UTC). A run is deleted when it finished more than 24 hours ago. Change `KEEP_HOURS` in the CronJob to use another age.
+- **Scope:** the namespace you apply it to.
+
+`setup.sh` applies it to `${INFRA_NAMESPACE}` together with the tasks and pipelines (not with `--skip-tasks` or `--run-only`). To install it by itself, or in team namespaces:
+
+```bash
+source config.env
+bash pipeline/prune/apply-prune.sh              # infra namespace
+bash pipeline/prune/apply-prune.sh --teams      # infra + every TEAMn_NAMESPACE
+bash pipeline/prune/apply-prune.sh team-01      # named namespaces only
+bash pipeline/prune/apply-prune.sh --dry-run    # client-side dry run
+```
+
+On OpenShift, remove `runAsUser` from the CronJob so the restricted SCC assigns a UID.
+
+`ops.sh cleanup-runs` still deletes older runs on demand.
+
+---
+
 ## Directory Structure
 
 ```
@@ -261,6 +287,9 @@ pipeline/
 ├── ops.sh                Day-to-day surgical fixes via raw oc (no Tekton)
 ├── lib/
 │   └── common.sh         Shared helpers sourced by both setup.sh and ops.sh
+├── prune/
+│   ├── pipelinerun-prune.yaml   CronJob + RBAC that deletes finished PipelineRuns
+│   └── apply-prune.sh           Install the pruner in infra and/or team namespaces
 ├── rbac/
 │   ├── 01-serviceaccount.yaml
 │   ├── 02-clusterrolebinding.yaml       dedicated clusters (cluster-admin)
