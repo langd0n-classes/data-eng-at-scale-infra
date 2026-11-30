@@ -1,0 +1,379 @@
+"""Unique event IDs, the startup read of the raw topic, and the rare duplicates."""
+import collections
+import json
+import os
+import sys
+import threading
+import time
+
+os.environ['EVENT_RATE_PER_SEC'] = '1.5'
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
+
+import event_generator as eg  # noqa: E402
+
+ID_RE = {'visit_id': 'V', 'admission_id': 'HA', 'vaccination_id': 'VAC',
+         'incident_id': 'EI', 'report_id': 'GHR'}
+
+
+class Fut:
+    def add_callback(self, cb, *a, **k):
+        return self
+
+    def add_errback(self, cb, *a, **k):
+        return self
+
+
+class Prod:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, topic, value=None, key=None):
+        self.sent.append((topic, key, json.dumps(value, sort_keys=True)))
+        return Fut()
+
+    def flush(self, timeout=None):
+        pass
+
+
+def test_sequencer_issues_ascending_ids_and_skips_used_ones():
+    seq = eg.IdSequencer()
+    for n in (100000, 100002, 100003):
+        seq.mark_event({'visit_id': f"V{n}"})
+    assert [seq.next('V') for _ in range(3)] == ['V100001', 'V100004', 'V100005']
+    assert seq.next('EI') == 'EI100000'   # each type counts on its own
+
+
+def test_mark_event_ignores_ids_that_do_not_fit():
+    seq = eg.IdSequencer()
+    for bad in ({'visit_id': 'V12'}, {'visit_id': 'X100000'}, {'visit_id': 7}, {'visit_id': 'V099999'},
+                {'visit_id': 'V1000000'}, {'visit_id': 'VAC100000'}, 'not a dict', None):
+        seq.mark_event(bad)
+    assert seq.next('V') == 'V100000'
+
+
+def test_sequencer_returns_none_when_every_number_is_used(monkeypatch):
+    monkeypatch.setattr(eg, 'ID_HIGH', eg.ID_LOW + 1)
+    seq = eg.IdSequencer()
+    assert [seq.next('V'), seq.next('V'), seq.next('V')] == ['V100000', 'V100001', None]
+    assert seq.next('V') is None
+
+
+def test_ids_are_assigned_at_send_time_and_never_repeat(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    gen = eg.EventGenerator()
+    gen.ids = eg.IdSequencer()
+    seen = collections.defaultdict(set)
+    for _ in range(3000):
+        ev = gen.generate_event()
+        gen._assign_unique_ids(ev)
+        for field, prefix in ID_RE.items():
+            if field in ev:
+                assert ev[field].startswith(prefix) and len(ev[field]) == len(prefix) + 6
+                assert ev[field] not in seen[field], f"{field} {ev[field]} repeated"
+                seen[field].add(ev[field])
+    assert all(seen.values())
+    # the first IDs are the lowest unused, so the sequence counts up from the bottom
+    assert min(seen['visit_id']) == 'V100000'
+
+
+def test_building_events_does_not_use_up_ids_so_a_queued_event_cannot_collide(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    gen = eg.EventGenerator()
+    gen.ids = eg.IdSequencer()
+    for _ in range(200):
+        gen.generate_event()                   # the pool builds hours ahead
+    assert gen.ids.next('V') == 'V100000'      # nothing was issued yet
+
+
+def test_a_second_pod_starts_after_the_first_pods_sent_ids_and_ignores_its_queue(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    monkeypatch.setattr(eg, 'EVENT_RATE_PER_SEC', 1000.0)
+    monkeypatch.setattr(eg, 'BAD_EVENT_RATE', 0.0)
+    monkeypatch.setattr(eg, 'DUPLICATE_RATE', 0.0)
+    a = eg.EventGenerator()
+    a.ids = eg.IdSequencer()
+    a._fill_pool(400)                          # a long queue, as the refill thread builds
+    prod = Prod()
+    a.producers = {'team00': prod}
+    a.running = True
+    t = threading.Thread(target=a.emit_thread_worker, daemon=True)
+    t.start()
+    deadline = time.time() + 30
+    while len(prod.sent) < 60 and time.time() < deadline:
+        time.sleep(0.01)
+    a.running = False
+    time.sleep(0.1)
+    topic = [json.loads(v) for _, _, v in prod.sent]
+    # pod B reads what A sent, as the startup read does, and ignores A's unsent queue
+    FakeConsumer.topic_values = [json.dumps(e).encode() for e in topic]
+    monkeypatch.setattr(eg, 'KafkaConsumer', FakeConsumer)
+    monkeypatch.setattr(eg, 'TopicPartition', FakeTP)
+    b = eg.EventGenerator()
+    b.ids = eg.IdSequencer()
+    eg.scan_used_ids('k:9092', 't', b.ids)
+    sent_ids = {(f, e[f]) for e in topic for f in ID_RE if f in e}
+    for _ in range(300):
+        ev = b.generate_event()
+        b._assign_unique_ids(ev)
+        for f in ID_RE:
+            if f in ev:
+                assert (f, ev[f]) not in sent_ids, f"{f} {ev[f]} was already sent by pod A"
+
+
+def test_without_a_sequencer_ids_are_random_as_before(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    gen = eg.EventGenerator()
+    assert gen.ids is None
+    ev = None
+    while ev is None or 'visit_id' not in ev:
+        ev = gen.generate_event()
+    assert len(ev['visit_id']) == 7
+
+
+def test_backfill_style_generator_without_init_still_makes_ids():
+    gen = eg.EventGenerator.__new__(eg.EventGenerator)   # no __init__, as backfill_history does
+    assert gen._new_id('V').startswith('V')
+
+
+class FakeTP:
+    def __init__(self, topic, partition):
+        self.topic, self.partition = topic, partition
+
+    def __hash__(self):
+        return hash((self.topic, self.partition))
+
+    def __eq__(self, other):
+        return (self.topic, self.partition) == (other.topic, other.partition)
+
+
+class FakeConsumer:
+    topic_values = []
+
+    def __init__(self, **kw):
+        self.pos = 0
+
+    partitions = {0}
+
+    def partitions_for_topic(self, topic):
+        return self.partitions
+
+    def assign(self, tps):
+        self.tp = tps[0]
+
+    def seek_to_beginning(self, *tps):
+        pass
+
+    def seek(self, tp, offset):
+        self.pos = offset
+
+    def end_offsets(self, tps):
+        return {self.tp: len(self.topic_values)}
+
+    def position(self, tp):
+        return self.pos
+
+    def poll(self, timeout_ms=0):
+        batch = [type('R', (), {'value': v})() for v in self.topic_values[self.pos:self.pos + 2]]
+        self.pos += len(batch)
+        return {self.tp: batch} if batch else {}
+
+    def close(self):
+        pass
+
+
+def test_scan_marks_every_id_in_the_topic_and_skips_bad_records(monkeypatch):
+    FakeConsumer.topic_values = [
+        json.dumps({'event_type': 'clinic_visit', 'visit_id': 'V100000'}).encode(),
+        b'not json at all',
+        json.dumps({'event_type': 'symptom_report', 'patient_id': 'P12345'}).encode(),
+        json.dumps({'event_type': 'vaccination', 'vaccination_id': 'VAC100001'}).encode(),
+    ]
+    monkeypatch.setattr(eg, 'KafkaConsumer', FakeConsumer)
+    monkeypatch.setattr(eg, 'TopicPartition', FakeTP)
+    seq = eg.IdSequencer()
+    count, ends = eg.scan_used_ids('k:9092', 'events.team00.raw', seq)
+    assert count == 4 and ends == {0: 4}
+    assert seq.next('V') == 'V100001' and seq.next('VAC') == 'VAC100000' and seq.next('VAC') == 'VAC100002'
+
+
+def test_a_failed_scan_falls_back_to_random_ids_and_still_starts_emitting(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {'team00': 'k0:9092'})
+    gen = eg.EventGenerator()
+    monkeypatch.setattr(eg, 'scan_used_ids', lambda *a, **k: (_ for _ in ()).throw(TimeoutError('slow')))
+    started = []
+    gen._start_event_threads = lambda: started.append(True)
+    gen._prepare_ids_then_emit()
+    assert gen.ids is None and started == [True]
+
+
+def test_scan_reads_the_state_teams_raw_topic(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {'team01': 'k1:9092', 'team00': 'k0:9092'})
+    assert eg.EventGenerator()._id_scan_source() == ('k0:9092', 'events.team00.raw')
+
+
+def test_ready_waits_for_emission(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    gen = eg.EventGenerator()
+    gen.producers = {'team01': Prod()}
+    monkeypatch.setattr(eg, '_generator', gen)
+    assert eg.ready()[1] == 503
+    gen.emitting = True
+    assert eg.ready()[1] == 200
+
+
+def _run_emit(monkeypatch, rate, n_events):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    monkeypatch.setattr(eg, 'EVENT_RATE_PER_SEC', 1000.0)
+    monkeypatch.setattr(eg, 'BAD_EVENT_RATE', 0.0)
+    monkeypatch.setattr(eg, 'DUPLICATE_RATE', rate)
+    gen = eg.EventGenerator()
+    gen._fill_pool(n_events)
+    prod = Prod()
+    gen.producers = {'team01': prod}
+    gen.running = True
+    t = threading.Thread(target=gen.emit_thread_worker, daemon=True)
+    t.start()
+    deadline = time.time() + 30
+    while gen.event_pool.qsize() and time.time() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.2)
+    gen.running = False
+    return prod.sent
+
+
+def test_duplicates_are_byte_identical_and_rare(monkeypatch):
+    sent = _run_emit(monkeypatch, 0.2, 300)
+    counts = collections.Counter(v for _, _, v in sent)
+    dupes = [v for v, c in counts.items() if c > 1]
+    assert dupes, "a 20% rate over 300 events must resend some"
+    assert 300 < len(sent) < 300 + 150                   # about a fifth more, never a flood
+    assert len(counts) == 300                            # every resend repeats an event already sent
+    assert max(counts.values()) == 2                     # an event is resent at most once
+
+
+def test_no_duplicates_when_the_rate_is_zero(monkeypatch):
+    sent = _run_emit(monkeypatch, 0.0, 100)
+    counts = collections.Counter(v for _, _, v in sent)
+    assert len(sent) == 100 and max(counts.values()) == 1
+
+
+def utc(*a):
+    return eg.datetime(*a, tzinfo=eg.timezone.utc)
+
+
+def test_duplicate_rate_follows_the_schedule_in_hours_from_the_start(monkeypatch):
+    start = utc(2026, 12, 1, 14, 7)
+    monkeypatch.setattr(eg, 'DUPLICATE_START', start)
+    monkeypatch.setenv('DUPLICATE_RATE_STEPS', '103.3=0.004, 41.7=0.002')
+    steps = eg._duplicate_rate_steps()
+    assert [v for _, v in steps] == [0.002, 0.004]       # sorted by hours
+    monkeypatch.setattr(eg, 'DUPLICATE_RATE_STEPS', steps)
+    monkeypatch.setattr(eg, 'DUPLICATE_RATE', 0.001)
+    assert eg.duplicate_rate_at(utc(2026, 12, 1, 14, 6)) == 0.001
+    assert eg.duplicate_rate_at(utc(2026, 12, 1, 14, 8)) == 0.001
+    assert eg.duplicate_rate_at(start + eg.timedelta(hours=41.69)) == 0.001
+    assert eg.duplicate_rate_at(start + eg.timedelta(hours=41.7)) == 0.002
+    assert eg.duplicate_rate_at(start + eg.timedelta(hours=103.3)) == 0.004
+    assert eg.duplicate_rate_at(start + eg.timedelta(days=30)) == 0.004
+
+
+def test_a_bad_duplicate_schedule_stops_the_generator_at_startup(monkeypatch):
+    monkeypatch.setattr(eg, 'DUPLICATE_START', utc(2026, 12, 1, 14, 7))
+    for bad in ('soon=0.1', 'inf=0.1', '1e300=0.1', 'nan=0.1', '5=2', '5', '5=x', '-1=0.1', '5=0.1,', ',5=0.1', '5=0.1,,6=0.2', ', ,'):
+        errors = []
+        monkeypatch.setattr(eg, 'CONFIG_ERRORS', errors)
+        monkeypatch.setenv('DUPLICATE_RATE_STEPS', bad)
+        assert eg._duplicate_rate_steps() == [] and len(errors) == 1, bad
+
+
+def test_steps_without_a_start_time_stop_the_generator(monkeypatch):
+    errors = []
+    monkeypatch.setattr(eg, 'CONFIG_ERRORS', errors)
+    monkeypatch.setattr(eg, 'DUPLICATE_START', None)
+    monkeypatch.setenv('DUPLICATE_RATE_STEPS', '5=0.1')
+    assert eg._duplicate_rate_steps() == [] and 'DUPLICATE_START' in errors[0]
+
+
+def test_unset_or_blank_schedule_changes_nothing(monkeypatch):
+    for value in (None, '', '   '):
+        errors = []
+        monkeypatch.setattr(eg, 'CONFIG_ERRORS', errors)
+        if value is None:
+            monkeypatch.delenv('DUPLICATE_RATE_STEPS', raising=False)
+        else:
+            monkeypatch.setenv('DUPLICATE_RATE_STEPS', value)
+        assert eg._duplicate_rate_steps() == [] and errors == []
+
+
+def test_tail_scan_catches_ids_written_after_the_first_read(monkeypatch):
+    FakeConsumer.topic_values = [json.dumps({'visit_id': 'V100000'}).encode()]
+    monkeypatch.setattr(eg, 'KafkaConsumer', FakeConsumer)
+    monkeypatch.setattr(eg, 'TopicPartition', FakeTP)
+    seq = eg.IdSequencer()
+    _, ends = eg.scan_used_ids('k:9092', 't', seq)
+    # the old pod writes after the first read, before this pod emits
+    FakeConsumer.topic_values.append(json.dumps({'visit_id': 'V100001'}).encode())
+    more, ends = eg.scan_used_ids('k:9092', 't', seq, offsets=ends)
+    assert more == 1 and ends == {0: 2}
+    assert seq.next('V') == 'V100002'
+
+
+def test_missing_partition_metadata_is_a_failed_scan_not_an_empty_one(monkeypatch):
+    class NoPartitions(FakeConsumer):
+        partitions = None
+    monkeypatch.setattr(eg, 'KafkaConsumer', NoPartitions)
+    try:
+        eg.scan_used_ids('k:9092', 't', eg.IdSequencer())
+    except RuntimeError as e:
+        assert 'no partition metadata' in str(e)
+    else:
+        raise AssertionError('an unreadable topic passed for an empty one')
+
+
+def test_prepare_scans_then_rescans_the_tail_twice(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {'team00': 'k0:9092'})
+    gen = eg.EventGenerator()
+    calls = []
+
+    def fake_scan(bootstrap, topic, seq, seconds=0, offsets=None):
+        calls.append(offsets)
+        return 5, {0: 10 * (len(calls))}
+    monkeypatch.setattr(eg, 'scan_used_ids', fake_scan)
+    gen._start_event_threads = lambda: None
+    gen._prepare_ids_then_emit()
+    assert calls == [None, {0: 10}, {0: 20}] and gen.ids is not None
+
+
+def test_a_non_ascii_digit_does_not_hide_the_ids_after_it():
+    seq = eg.IdSequencer()
+    seq.mark_event({'visit_id': 'V\u0660\u0660\u0660\u0660\u0660\u0660', 'report_id': 'GHR100000'})
+    assert seq.next('GHR') == 'GHR100001'
+
+
+def test_exhaustion_is_logged_once_for_each_prefix(monkeypatch, caplog):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    monkeypatch.setattr(eg, 'ID_HIGH', eg.ID_LOW)
+    gen = eg.EventGenerator()
+    gen.ids = eg.IdSequencer()
+    for _ in range(3):
+        gen._assign_unique_ids({'visit_id': 'V555555', 'incident_id': 'EI555555'})
+    errors = [r.message for r in caplog.records if 'IDs are random again' in r.message]
+    assert len(errors) == 2   # V once and EI once; the first call of each takes the only number
+
+
+def test_a_start_time_past_the_date_range_stops_the_generator(monkeypatch):
+    errors = []
+    monkeypatch.setattr(eg, 'CONFIG_ERRORS', errors)
+    monkeypatch.setenv('DUPLICATE_START', '0001-01-01T00:00:00+01:00')
+    assert eg._env_time('DUPLICATE_START') is None and len(errors) == 1
+
+
+def test_a_resend_stops_queueing_after_its_deadline(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    gen = eg.EventGenerator()
+    first, second = Prod(), Prod()
+    gen.producers = {'team01': first, 'team02': second}
+    gen._send_to_all_teams({'a': 1}, {}, deadline=time.monotonic() - 1)
+    assert not first.sent and not second.sent
+    gen._send_to_all_teams({'a': 1}, {}, deadline=time.monotonic() + 60)
+    assert len(first.sent) == 1 and len(second.sent) == 1

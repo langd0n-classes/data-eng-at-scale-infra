@@ -20,6 +20,7 @@ Labeled history for training is written by backfill_history.py (separate entry p
 
 import os
 import sys
+import collections
 import json
 import time
 import random
@@ -112,6 +113,19 @@ LABEL_STATE_TOPIC = os.getenv('LABEL_STATE_TOPIC', 'staff.outbreak_state')
 LABEL_STATE_TEAM = os.getenv('LABEL_STATE_TEAM', 'team00')
 LABEL_TICK_SECONDS = 15
 
+# Unique event IDs. Off by default. With UNIQUE_IDS=1 the generator reads its raw topic at
+# startup, marks every ID already used, and issues each new ID from the lowest unused number
+# in the same shape as before (a prefix and six digits). A failed read leaves the old random IDs.
+UNIQUE_IDS = os.getenv('UNIQUE_IDS', '').strip().lower() in ('1', 'true', 'yes')
+ID_LOW, ID_HIGH = 100000, 999999
+ID_FIELDS = {'visit_id': 'V', 'admission_id': 'HA', 'vaccination_id': 'VAC',
+             'incident_id': 'EI', 'report_id': 'GHR'}
+ID_SCAN_SECONDS = 1800    # longest read of the raw topic at startup
+
+# Share of events sent a second time, byte for byte, soon after the first. 0 turns it off.
+DUPLICATE_RATE = min(1.0, _env_float('DUPLICATE_RATE', 0.0))
+DUPLICATE_WINDOW_SECONDS = 600
+
 
 def _env_prob(name: str, default: float) -> float:
     value = _env_float(name, default)
@@ -141,9 +155,69 @@ def _env_time(name: str):
         logger.error(msg)
         CONFIG_ERRORS.append(msg)
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    try:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except OverflowError:
+        msg = f"{name}={raw!r} is outside the range of dates the generator supports"
+        logger.error(msg)
+        CONFIG_ERRORS.append(msg)
+        return None
+
+
+DUPLICATE_START = _env_time('DUPLICATE_START')
+
+
+def _duplicate_rate_steps() -> list:
+    """DUPLICATE_RATE_STEPS="<hours>=<rate>,<hours>=<rate>": the rate from that many hours after DUPLICATE_START.
+
+    Before the first step the rate is DUPLICATE_RATE. A value that does not parse, an empty
+    element, or steps without DUPLICATE_START is added to CONFIG_ERRORS, and main() refuses to start.
+    """
+    raw = os.getenv('DUPLICATE_RATE_STEPS', '').strip()
+    if not raw:
+        return []
+    steps = []
+    for item in (x.strip() for x in raw.split(',')):
+        try:
+            hours, rate = item.split('=')
+            at, value = float(hours), float(rate)
+            if not (0.0 <= at < float('inf') and 0.0 <= value <= 1.0):  # also rejects NaN
+                raise ValueError('out of range')
+            steps.append((at, value))
+        except ValueError:
+            msg = (f"DUPLICATE_RATE_STEPS item {item!r} is not <hours>=<rate from 0 to 1> "
+                   f"(for example 52.5=0.004)")
+            logger.error(msg)
+            CONFIG_ERRORS.append(msg)
+            return []
+    if DUPLICATE_START is None:
+        msg = "DUPLICATE_RATE_STEPS needs DUPLICATE_START (a UTC ISO time, for example 2026-12-01T14:07:00Z)"
+        logger.error(msg)
+        CONFIG_ERRORS.append(msg)
+        return []
+    try:
+        for hours, _ in steps:
+            _ = DUPLICATE_START + timedelta(hours=hours)
+    except (OverflowError, ValueError):
+        msg = f"DUPLICATE_RATE_STEPS has hours that run past the year 9999: {raw!r}"
+        logger.error(msg)
+        CONFIG_ERRORS.append(msg)
+        return []
+    return sorted(steps)
+
+
+DUPLICATE_RATE_STEPS = _duplicate_rate_steps()
+
+
+def duplicate_rate_at(now: datetime) -> float:
+    """The share of events resent at this time."""
+    rate = DUPLICATE_RATE
+    for hours, value in DUPLICATE_RATE_STEPS:
+        if now >= DUPLICATE_START + timedelta(hours=hours):
+            rate = value
+    return rate
 
 
 # Scheduled behaviors. Each is off unless its start time is set. Every choice (when a
@@ -198,7 +272,7 @@ def ready():
     if _generator is None:
         return {'status': 'not ready', 'reason': 'generator not started'}, 503
     connected = len(_generator.producers)
-    ok = connected > 0
+    ok = connected > 0 and _generator.emitting
     return ({
         'status': 'ready' if ok else 'not ready',
         'teams_connected': connected,
@@ -432,6 +506,79 @@ def false_alarm_plan(seed, hour: datetime, probability: float):
         return None
     start = hour_floor(hour) + timedelta(minutes=31, seconds=int(rng.uniform(0, 14 * 60)))
     return start, rng.random()
+
+
+class IdSequencer:
+    """Issues unused IDs in order. One byte per number for each ID type (about 4.5 MB in all)."""
+
+    def __init__(self):
+        self.used = {p: bytearray(ID_HIGH - ID_LOW + 1) for p in ID_FIELDS.values()}
+        self.cursor = {p: ID_LOW for p in ID_FIELDS.values()}
+        self.lock = Lock()
+
+    def mark_event(self, event) -> None:
+        """Mark each ID that the event carries as used. Anything that does not fit is ignored."""
+        if not isinstance(event, dict):
+            return
+        for field, prefix in ID_FIELDS.items():
+            value = event.get(field)
+            if not isinstance(value, str) or not value.startswith(prefix):
+                continue
+            digits = value[len(prefix):]
+            if len(digits) == 6 and digits.isascii() and digits.isdigit() and ID_LOW <= int(digits) <= ID_HIGH:
+                self.used[prefix][int(digits) - ID_LOW] = 1
+
+    def next(self, prefix: str):
+        """The next unused ID of this type, or None when every number is used."""
+        with self.lock:
+            used, i = self.used[prefix], self.cursor[prefix] - ID_LOW
+            while i <= ID_HIGH - ID_LOW and used[i]:
+                i += 1
+            if i > ID_HIGH - ID_LOW:
+                self.cursor[prefix] = ID_HIGH + 1
+                return None
+            used[i] = 1
+            self.cursor[prefix] = ID_LOW + i + 1
+            return f"{prefix}{ID_LOW + i}"
+
+
+def scan_used_ids(bootstrap: str, topic: str, sequencer: IdSequencer, seconds: float = ID_SCAN_SECONDS,
+                  offsets: dict = None):
+    """Read topic to its end as it stood when the read began; mark every ID.
+
+    offsets ({partition: next offset}) starts the read there, to catch what was written after an
+    earlier read. Returns (events read, {partition: end offset}). A topic with no partition
+    metadata raises: an unreadable topic must not pass for an empty one.
+    """
+    consumer = KafkaConsumer(bootstrap_servers=[bootstrap], group_id=None, enable_auto_commit=False,
+                             auto_offset_reset='earliest', max_poll_records=2000)
+    count = 0
+    try:
+        partitions = consumer.partitions_for_topic(topic)
+        if not partitions:
+            raise RuntimeError(f"no partition metadata for {topic}; cannot tell an empty topic from an unreadable one")
+        tps = [TopicPartition(topic, p) for p in sorted(partitions)]
+        consumer.assign(tps)
+        if offsets:
+            for tp in tps:
+                consumer.seek(tp, offsets.get(tp.partition, 0))
+        else:
+            consumer.seek_to_beginning(*tps)
+        end = consumer.end_offsets(tps)
+        deadline = time.monotonic() + seconds
+        while any(consumer.position(tp) < end[tp] for tp in tps):
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"could not read all of {topic} within {seconds:.0f}s")
+            for batch in consumer.poll(timeout_ms=2000).values():
+                for rec in batch:
+                    try:
+                        sequencer.mark_event(json.loads(rec.value))
+                    except Exception:
+                        pass  # a bad event has no usable ID
+                    count += 1
+        return count, {tp.partition: end[tp] for tp in tps}
+    finally:
+        consumer.close()
 
 
 def record_key(rec: dict) -> str:
@@ -1292,6 +1439,8 @@ class EventGenerator:
         # (profile, affected_regions tuple) of the newest event taken from the pool; None until one is.
         self.emitted_state = None
         self._topics_ready = set()   # teams whose label topic has unlimited retention
+        self.ids = None              # IdSequencer once the startup read of the raw topic works
+        self.emitting = False        # True once the refill and emit threads run
         self._topic_failures = {}
         self.labels = self._build_label_service()
         fa = false_alarm_config_from_env()
@@ -1567,7 +1716,7 @@ class EventGenerator:
         return {
             'event_type': 'clinic_visit',
             'timestamp': datetime.now(timezone.utc).isoformat(),
-            'visit_id': f"V{random.randint(100000, 999999)}",
+            'visit_id': self._new_id('V'),
             'patient_id': f"P{random.randint(10000, 99999)}",
             'age': _age,
             'clinic_id': f"C{random.randint(1, 50)}",
@@ -1628,7 +1777,7 @@ class EventGenerator:
         return {
             'event_type': 'hospital_admission',
             'timestamp': datetime.now(timezone.utc).isoformat(),
-            'admission_id': f"HA{random.randint(100000, 999999)}",
+            'admission_id': self._new_id('HA'),
             'patient_id': f"P{random.randint(10000, 99999)}",
             'age': _age,
             'hospital_id': f"H{random.randint(1, 20)}",
@@ -1675,7 +1824,7 @@ class EventGenerator:
         return {
             'event_type': 'vaccination',
             'timestamp': datetime.now(timezone.utc).isoformat(),
-            'vaccination_id': f"VAC{random.randint(100000, 999999)}",
+            'vaccination_id': self._new_id('VAC'),
             'patient_id': f"P{random.randint(10000, 99999)}",
             'age': _age,
             'region': _region,
@@ -1747,7 +1896,7 @@ class EventGenerator:
         return {
             'event_type': 'emergency_incident',
             'timestamp': datetime.now(timezone.utc).isoformat(),
-            'incident_id': f"EI{random.randint(100000, 999999)}",
+            'incident_id': self._new_id('EI'),
             'patient_id': f"P{random.randint(10000, 99999)}",
             'age': _age,
             'region': _region,
@@ -1812,7 +1961,7 @@ class EventGenerator:
         return {
             'event_type': 'general_health_report',
             'timestamp': datetime.now(timezone.utc).isoformat(),
-            'report_id': f"GHR{random.randint(100000, 999999)}",
+            'report_id': self._new_id('GHR'),
             'patient_id': f"P{random.randint(10000, 99999)}",
             'age': _age,
             'region': _region,
@@ -1826,6 +1975,30 @@ class EventGenerator:
             'overall_health_score': _health_score,
             'last_checkup_days_ago': random.randint(0, 730),
         }
+
+    def _new_id(self, prefix: str) -> str:
+        """A random ID. The pool builds events hours ahead, so this is a placeholder when UNIQUE_IDS is on."""
+        return f"{prefix}{random.randint(ID_LOW, ID_HIGH)}"
+
+    def _assign_unique_ids(self, event: dict) -> None:
+        """Replace each ID of the event with the next unused one, at the moment of sending.
+
+        Assigning at send time keeps unsent events out of the count: a restart loses nothing that
+        the used-ID set must know, because every issued ID is already in the topic.
+        """
+        ids = self.ids
+        if ids is None:
+            return
+        for field, prefix in ID_FIELDS.items():
+            if field in event:
+                value = ids.next(prefix)
+                if value is not None:
+                    event[field] = value
+                    continue
+                logged = self.__dict__.setdefault('_ids_exhausted_logged', set())
+                if prefix not in logged:
+                    logged.add(prefix)
+                    logger.error(f"[IDS] Every {prefix} number is used; new {prefix} IDs are random again")
 
     def generate_event(self) -> dict:
         """Generate an event based on current outbreak state."""
@@ -1924,12 +2097,40 @@ class EventGenerator:
                 logger.error(f"Error in refill loop: {e}", exc_info=True)
                 time.sleep(60)
 
+    def _send_to_all_teams(self, value, failed_sends: dict, deadline: float = None):
+        """Send one raw value to every team's raw topic. Every team gets the same value.
+
+        deadline (a time.monotonic() value) stops the sends that have not been queued yet.
+        """
+        for team_id, producer in self.producers.items():
+            if deadline is not None and time.monotonic() > deadline:
+                break
+            if team_id == 'shared':
+                topic = EXPLICIT_TOPIC if EXPLICIT_TOPIC else f"{TOPIC_PREFIX}{TOPIC_SUFFIX.lstrip('.')}"
+            else:
+                topic = f"{TOPIC_PREFIX}{team_id}{TOPIC_SUFFIX}"
+
+            def _on_error(exc, tid=team_id):
+                failed_sends[tid] = failed_sends.get(tid, 0) + 1
+                if failed_sends[tid] % 10 == 1:
+                    logger.error(f"Error sending to {tid}: {exc}")
+
+            def _on_success(_, tid=team_id):
+                failed_sends.pop(tid, None)
+
+            try:
+                producer.send(topic, value=value).add_callback(_on_success).add_errback(_on_error)
+            except Exception as e:
+                _on_error(e)
+
     def emit_thread_worker(self):
         """Emit thread: drains pool to Kafka at variable pace based on outbreak profile."""
         logger.info(f"Starting emission to {len(self.producers)} teams")
         event_count = 0
         bad_count = 0
         failed_sends = {}
+        recent = collections.deque()   # (sent at, event) of good events, for the duplicates
+        duplicate_count = 0
         _burden_cap = BASE_BEDS / BED_PRESSURE_FACTOR
         _last_burden_decay_time = time.monotonic()
 
@@ -1960,6 +2161,7 @@ class EventGenerator:
                 # Stamp the event when it is sent. The refill thread builds a
                 # 6-hour batch at once, so a build-time stamp put every event
                 # in a batch at the same moment.
+                self._assign_unique_ids(event)
                 event['timestamp'] = datetime.now(timezone.utc).isoformat()
                 event['source'] = 'event-generator'
                 event['schema_version'] = '1.0'
@@ -1972,24 +2174,24 @@ class EventGenerator:
                     bad_count += 1
 
                 # Send to all teams
-                for team_id, producer in self.producers.items():
-                    if team_id == 'shared':
-                        topic = EXPLICIT_TOPIC if EXPLICIT_TOPIC else f"{TOPIC_PREFIX}{TOPIC_SUFFIX.lstrip('.')}"
-                    else:
-                        topic = f"{TOPIC_PREFIX}{team_id}{TOPIC_SUFFIX}"
+                _first_sent = time.monotonic()
+                self._send_to_all_teams(value, failed_sends)
 
-                    def _on_error(exc, tid=team_id):
-                        failed_sends[tid] = failed_sends.get(tid, 0) + 1
-                        if failed_sends[tid] % 10 == 1:
-                            logger.error(f"Error sending to {tid}: {exc}")
-
-                    def _on_success(_, tid=team_id):
-                        failed_sends.pop(tid, None)
-
-                    try:
-                        producer.send(topic, value=value).add_callback(_on_success).add_errback(_on_error)
-                    except Exception as e:
-                        _on_error(e)
+                # Send an earlier good event a second time, unchanged, now and then.
+                # An event is resent at most once, and only within DUPLICATE_WINDOW_SECONDS of its first send.
+                _dup_rate = duplicate_rate_at(datetime.now(timezone.utc))
+                if _dup_rate and recent:
+                    _now = time.monotonic()
+                    while recent and _now - recent[0][0] > DUPLICATE_WINDOW_SECONDS:
+                        recent.popleft()            # drop expired entries before choosing
+                if _dup_rate and recent and random.random() < _dup_rate:
+                    _pick = random.randrange(len(recent))
+                    _sent_at, _again = recent[_pick]
+                    del recent[_pick]
+                    self._send_to_all_teams(_again, failed_sends, deadline=_sent_at + DUPLICATE_WINDOW_SECONDS)
+                    duplicate_count += 1
+                if _dup_rate and value is event:
+                    recent.append((_first_sent, event))
 
                 # Update symptom burden: increment for high-acuity events, time-based decay always
                 event_type = event.get('event_type', '')
@@ -2014,7 +2216,8 @@ class EventGenerator:
                         except Exception as e:
                             logger.error(f"Flush error: {e}")
                     team_names = ', '.join(sorted(self.producers.keys()))
-                    logger.info(f"[EMIT] Produced {event_count} events ({bad_count} bad) → teams: [{team_names}]")
+                    logger.info(f"[EMIT] Produced {event_count} events ({bad_count} bad, "
+                                f"{duplicate_count} sent twice) → teams: [{team_names}]")
 
                 time.sleep(sleep_time)
 
@@ -2040,6 +2243,41 @@ class EventGenerator:
                     self.producers[team_id] = producer
                     logger.info(f"Recovered Kafka connection for {team_id} — resuming emission to it")
 
+    def _start_event_threads(self):
+        # Start RefillThread (generates events periodically)
+        Thread(target=self.refill_thread_worker, daemon=True).start()
+        logger.info("RefillThread started (generates batch every 6h, checks outbreak schedule)")
+
+        # Start EmitThread (drains pool to Kafka)
+        Thread(target=self.emit_thread_worker, daemon=True).start()
+        logger.info("EmitThread started (continuous emission at variable pace)")
+        self.emitting = True
+
+    def _id_scan_source(self):
+        """(bootstrap, raw topic) to read for used IDs: the state team's Kafka, as the labels use."""
+        if TEAM_KAFKA_MAPPING:
+            team = LABEL_STATE_TEAM if LABEL_STATE_TEAM in TEAM_KAFKA_MAPPING else next(iter(TEAM_KAFKA_MAPPING))
+            return TEAM_KAFKA_MAPPING[team], raw_topic(team)
+        return SINGLE_BOOTSTRAP, raw_topic('shared')
+
+    def _prepare_ids_then_emit(self):
+        try:
+            bootstrap, topic = self._id_scan_source()
+            sequencer = IdSequencer()
+            started = time.monotonic()
+            count, ends = scan_used_ids(bootstrap, topic, sequencer)
+            # A rolling update keeps the old pod sending until this one is ready. Read what it
+            # wrote during the scan, twice, so the gap that remains is a few seconds.
+            for _ in range(2):
+                more, ends = scan_used_ids(bootstrap, topic, sequencer, offsets=ends)
+                count += more
+            self.ids = sequencer
+            logger.info(f"[IDS] Marked the IDs of {count} events in {topic} "
+                        f"({time.monotonic() - started:.0f}s); new IDs are unique from here")
+        except Exception as e:
+            logger.error(f"[IDS] Could not read the used IDs ({e}); emitting random IDs as before")
+        self._start_event_threads()
+
     def start(self):
         """Start the event generator."""
         if not self.connect_all_kafka():
@@ -2053,13 +2291,13 @@ class EventGenerator:
         # retried by the label thread; nothing is released before it succeeds.
         self.labels.ensure_loaded()
 
-        # Start RefillThread (generates events periodically)
-        Thread(target=self.refill_thread_worker, daemon=True).start()
-        logger.info("RefillThread started (generates batch every 6h, checks outbreak schedule)")
-
-        # Start EmitThread (drains pool to Kafka)
-        Thread(target=self.emit_thread_worker, daemon=True).start()
-        logger.info("EmitThread started (continuous emission at variable pace)")
+        # Start the RefillThread and EmitThread. With UNIQUE_IDS they wait for the read of the
+        # raw topic, which takes minutes, so that read runs in its own thread and /ready stays
+        # false until emission starts (a rolling update keeps the old pod until then).
+        if UNIQUE_IDS:
+            Thread(target=self._prepare_ids_then_emit, daemon=True).start()
+        else:
+            self._start_event_threads()
 
         # Start LabelThread (records each hour's state, releases delayed labels)
         Thread(target=self.label_thread_worker, daemon=True).start()
