@@ -118,7 +118,7 @@ data:
     cutoff = datetime.now(timezone.utc) - timedelta(
         hours=float(os.environ.get("KEEP_HOURS", "24")))
     dry = os.environ.get("DRY_RUN", "") == "true"
-    deleted = kept = gone = failed = 0
+    deleted = would = kept = gone = failed = 0
     for run in list_runs():
         name, uid = run["metadata"]["name"], run["metadata"]["uid"]
         done = run.get("status", {}).get("completionTime")
@@ -127,7 +127,7 @@ data:
             kept += 1
             continue
         if dry:
-            deleted += 1
+            would += 1
             print("would delete", name)
             continue
         # The UID precondition makes the API refuse the delete (409) if a new
@@ -150,8 +150,8 @@ data:
         except (OSError, http.client.HTTPException, ValueError) as e:
             failed += 1
             print("FAILED", name, e, file=sys.stderr)
-    print("pipelineruns deleted:", deleted, "already gone:", gone,
-          "kept:", kept, "failed:", failed)
+    print("pipelineruns deleted:", deleted, "would delete:", would,
+          "already gone:", gone, "kept:", kept, "failed:", failed)
     sys.exit(1 if failed else 0)
 ---
 apiVersion: batch/v1

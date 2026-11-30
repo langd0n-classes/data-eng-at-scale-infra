@@ -261,7 +261,7 @@ Each PipelineRun that uses a `volumeClaimTemplate` workspace (`shared-data`, `so
 
 - **What:** deletes PipelineRuns that have a `completionTime` (succeeded, failed, or cancelled). Kubernetes then deletes their workspace PVCs, TaskRuns, pods, and pod logs. Runs that are still running are kept.
 - **When:** every hour at minute 50 (UTC). A run is deleted when it finished more than `KEEP_HOURS` (24) hours ago.
-- **Test:** set `DRY_RUN` to `true` in the CronJob to list what it would delete without deleting.
+- **Test:** set `DRY_RUN` to `"true"` in `pipelinerun-prune.yaml` before you install it. The job then lists what it would delete and deletes nothing.
 - **Scope:** the namespace you install it in. Install it only in staff namespaces. In a team namespace it deletes the team's run history and logs.
 
 `apply-prune.sh` installs it only in `INFRA_NAMESPACE` and the namespaces listed in `PRUNE_ALLOWED_NAMESPACES` in `config.env`:

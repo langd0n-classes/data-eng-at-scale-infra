@@ -70,26 +70,29 @@ case "$platform" in
   *) echo "PRUNE_PLATFORM must be openshift or kubernetes" >&2; exit 1 ;;
 esac
 
-ERR="$(mktemp)"
-trap 'rm -f "$ERR"' EXIT
 failed=()
 for ns in "${NAMESPACES[@]}"; do
   echo "pipelinerun-prune -> ${ns} (deletes finished PipelineRuns, their TaskRuns, pods, and logs)"
-  # One lookup. Stop on any error other than NotFound, so a permissions or
-  # network error cannot hide an existing CronJob from another source.
-  if owner="$("${CLI_CMD[@]}" get cronjob pipelinerun-prune -n "$ns" \
-      -o jsonpath='{.metadata.labels.component}' 2>"$ERR")"; then
-    if [[ "$owner" != "prune" && "$REPLACE" != "true" ]]; then
-      echo "  skipped: ${ns} already has a pipelinerun-prune CronJob from another source; use --replace" >&2
-      failed+=("$ns")
-      continue
-    fi
-  elif ! grep -q NotFound "$ERR"; then
-    echo "  skipped: cannot check for an existing CronJob in ${ns}: $(cat "$ERR")" >&2
+  # Stop on any lookup error, so a permissions or network error cannot hide an
+  # existing CronJob from another source. Empty output means it does not exist.
+  if ! owner="$("${CLI_CMD[@]}" get cronjob pipelinerun-prune -n "$ns" --ignore-not-found \
+      -o 'jsonpath={.metadata.name}/{.metadata.labels.component}')"; then
+    echo "  skipped: cannot check for an existing CronJob in ${ns}" >&2
     failed+=("$ns")
     continue
   fi
-  if ! "${CLI_CMD[@]}" apply ${DRY[@]+"${DRY[@]}"} -n "$ns" -f - <<< "$RENDERED"; then
+  if [[ -z "$owner" ]]; then
+    # create, not apply: it fails if another installer created the objects
+    # since the lookup.
+    verb=create
+  elif [[ "$owner" == "pipelinerun-prune/prune" || "$REPLACE" == "true" ]]; then
+    verb=apply
+  else
+    echo "  skipped: ${ns} already has a pipelinerun-prune CronJob from another source; use --replace" >&2
+    failed+=("$ns")
+    continue
+  fi
+  if ! "${CLI_CMD[@]}" "$verb" ${DRY[@]+"${DRY[@]}"} -n "$ns" -f - <<< "$RENDERED"; then
     failed+=("$ns")
   fi
 done
