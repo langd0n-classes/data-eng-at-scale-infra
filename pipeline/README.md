@@ -273,6 +273,8 @@ bash pipeline/prune/apply-prune.sh team-00      # a namespace in PRUNE_ALLOWED_N
 
 It refuses to replace a `pipelinerun-prune` CronJob that it did not install, unless you pass `--replace`. On OpenShift it removes `runAsUser`, so the restricted SCC assigns the UID. If it cannot query the API to detect OpenShift, it stops; set `PRUNE_PLATFORM` to `openshift` or `kubernetes` to skip detection.
 
+Known limit: the ownership check and the update are two separate API calls. If someone replaces the `pipelinerun-prune` CronJob between them, `apply-prune.sh` overwrites the replacement. Do not run two installers against the same namespace at once.
+
 ---
 
 ## Directory Structure
