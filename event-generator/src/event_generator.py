@@ -172,7 +172,8 @@ DUPLICATE_START = _env_time('DUPLICATE_START')
 # symptom_report events had no ID field. From SYMPTOM_ID_START (UTC; unset = off) every
 # symptom_report sent gets a symptom_report_id (SR and six digits), placed after timestamp. It is
 # added at the moment of sending, so the field appears at that time, also for events queued before
-# it. With UNIQUE_IDS it comes from the lowest unused number, like the other IDs.
+# it. With UNIQUE_IDS it comes from the lowest unused number, like the other IDs. An event that
+# carries it has schema_version "1.1" (a minor version adds an optional field); all others "1.0".
 SYMPTOM_ID_START = _env_time('SYMPTOM_ID_START')
 SYMPTOM_ID_FIELD = 'symptom_report_id'
 
@@ -1490,7 +1491,7 @@ class EventGenerator:
         self._assign_unique_ids(event)
         event['timestamp'] = now.isoformat()
         event['source'] = 'event-generator'
-        event['schema_version'] = '1.0'
+        event['schema_version'] = '1.1' if SYMPTOM_ID_FIELD in event else '1.0'
         value = event
         if BAD_EVENT_RATE and random.random() < BAD_EVENT_RATE:
             value = make_bad_event(event)
@@ -2193,7 +2194,7 @@ class EventGenerator:
                 self._assign_unique_ids(event)
                 event['timestamp'] = _now.isoformat()
                 event['source'] = 'event-generator'
-                event['schema_version'] = '1.0'
+                event['schema_version'] = '1.1' if SYMPTOM_ID_FIELD in event else '1.0'
 
                 # Every team gets the same value, so a bad event is the same
                 # for all teams.

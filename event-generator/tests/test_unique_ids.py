@@ -552,3 +552,84 @@ def test_a_bad_symptom_id_start_stops_the_generator(monkeypatch):
     monkeypatch.setattr(eg, 'CONFIG_ERRORS', errors)
     monkeypatch.setenv('SYMPTOM_ID_START', 'tonight')
     assert eg._env_time('SYMPTOM_ID_START') is None and len(errors) == 1
+
+
+# schema_version: "1.1" exactly when the event carries symptom_report_id.
+
+def test_schema_version_is_1_1_only_on_symptom_reports_with_an_id(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    gen = eg.EventGenerator()
+    gen.ids = eg.IdSequencer()
+    gen._fill_pool(300)
+    monkeypatch.setattr(eg, 'SYMPTOM_ID_START', eg.datetime.now(eg.timezone.utc) - eg.timedelta(seconds=1))
+    prod = ByteProd()
+    _run_emit_until(monkeypatch, gen, prod, 300)
+    events = [json.loads(v) for _, _, v in prod.sent]
+    assert any(e['event_type'] == 'symptom_report' for e in events)
+    for e in events:
+        want = '1.1' if e['event_type'] == 'symptom_report' else '1.0'
+        assert e['schema_version'] == want, e
+        assert ('symptom_report_id' in e) == (want == '1.1')
+
+
+def test_schema_version_stays_1_0_before_the_start_and_when_unset(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    for start in (None, eg.datetime.now(eg.timezone.utc) + eg.timedelta(hours=1)):
+        monkeypatch.setattr(eg, 'SYMPTOM_ID_START', start)
+        gen = eg.EventGenerator()
+        gen.ids = eg.IdSequencer()
+        gen._fill_pool(200)
+        prod = ByteProd()
+        _run_emit_until(monkeypatch, gen, prod, 200)
+        assert {json.loads(v)['schema_version'] for _, _, v in prod.sent} == {'1.0'}
+
+
+def test_false_alarm_reports_get_1_1_with_the_id_and_1_0_before(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    monkeypatch.setattr(eg, 'BAD_EVENT_RATE', 0.0)
+    gen = eg.EventGenerator()
+    gen.ids = eg.IdSequencer()
+    prod = ByteProd()
+    gen.producers = {'team01': prod}
+    monkeypatch.setattr(eg, 'SYMPTOM_ID_START', eg.datetime.now(eg.timezone.utc) + eg.timedelta(hours=1))
+    gen.send_false_alarm_event('Newton')
+    monkeypatch.setattr(eg, 'SYMPTOM_ID_START', eg.datetime.now(eg.timezone.utc) - eg.timedelta(seconds=1))
+    gen.send_false_alarm_event('Newton')
+    first, second = (json.loads(v) for _, _, v in prod.sent)
+    assert first['schema_version'] == '1.0' and 'symptom_report_id' not in first
+    assert second['schema_version'] == '1.1' and second['symptom_report_id'] == 'SR100000'
+
+
+def test_a_report_sent_before_the_start_and_resent_after_it_stays_1_0_without_an_id(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    monkeypatch.setattr(eg, 'SYMPTOM_ID_START', eg.datetime.now(eg.timezone.utc) + eg.timedelta(hours=1))
+    monkeypatch.setattr(eg, 'EVENT_RATE_PER_SEC', 1000.0)
+    monkeypatch.setattr(eg, 'BAD_EVENT_RATE', 0.0)
+    monkeypatch.setattr(eg, 'DUPLICATE_RATE', 1e-12)   # nonzero, so first sends are kept for resending
+    gen = eg.EventGenerator()
+    gen.ids = eg.IdSequencer()
+    gen._fill_pool(400)
+    prod = ByteProd()
+    gen.producers = {'team01': prod}
+    gen.running = True
+    t = threading.Thread(target=gen.emit_thread_worker, daemon=True)
+    t.start()
+    deadline = time.time() + 30
+    while len(prod.sent) < 150 and time.time() < deadline:
+        time.sleep(0.01)
+    # the start passes and resends begin: every resend repeats a pre-start first send
+    monkeypatch.setattr(eg, 'SYMPTOM_ID_START', eg.datetime.now(eg.timezone.utc))
+    n_before = len(prod.sent)
+    monkeypatch.setattr(eg, 'DUPLICATE_RATE', 1.0)
+    time.sleep(0.05)
+    monkeypatch.setattr(eg, 'DUPLICATE_RATE', 1e-12)
+    gen.running = False
+    t.join(5)
+    before = {v for _, _, v in prod.sent[:n_before]}
+    pre_start_resends = [json.loads(v) for _, _, v in prod.sent[n_before:] if v in before]
+    assert pre_start_resends, "some pre-start events must be resent after the start"
+    for e in pre_start_resends:
+        assert e['schema_version'] == '1.0' and 'symptom_report_id' not in e
+    for _, _, v in prod.sent[n_before:]:
+        e = json.loads(v)
+        assert ('symptom_report_id' in e) == (e['schema_version'] == '1.1')
