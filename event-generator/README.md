@@ -17,7 +17,7 @@ Event types:
 - **Emergency Incidents** — emergency events (placeholder)
 - **General Health Reports** — general reports (placeholder)
 
-All events include: `source: "event-generator"` and `schema_version: "1.0"`
+All events include `source: "event-generator"`. `schema_version` is `"1.1"` on every event that carries `symptom_report_id`, and `"1.0"` on every other event.
 
 ---
 
@@ -293,7 +293,7 @@ kubectl get pods -A | grep kafka-team
 
 ### Symptom Report
 
-`symptom_report_id` is present only from `SYMPTOM_ID_START` on (see Configuration).
+`symptom_report_id` is present only from `SYMPTOM_ID_START` on (see Configuration); a report that carries it has `schema_version` "1.1", one without it "1.0".
 
 ```json
 {
@@ -309,7 +309,7 @@ kubectl get pods -A | grep kafka-team
   "reported_via": "mobile_app",
   "available_beds": 342,
   "source": "event-generator",
-  "schema_version": "1.0"
+  "schema_version": "1.1"
 }
 ```
 
@@ -384,7 +384,7 @@ All configuration is done via `config.env`. Key settings:
 | `DUPLICATE_RATE` | Share of events sent a second time to every team, byte for byte (same timestamp), at most `600` seconds after the first send. An event is resent at most once. A team whose first send failed can receive the resend as its first copy. Not in the ConfigMap template | `0` |
 | `DUPLICATE_RATE_STEPS` | Changes `DUPLICATE_RATE` on a schedule: `<hours>=<rate>,<hours>=<rate>`, hours after `DUPLICATE_START`. From each step on the generator uses that rate; before the first step it uses `DUPLICATE_RATE`. Needs `DUPLICATE_START`. A value that does not parse, or an empty element, stops the generator at startup (exit 2). Example: `41.7=0.002,103.3=0.004`. Not in the ConfigMap template | unset |
 | `DUPLICATE_START` | UTC ISO time that `DUPLICATE_RATE_STEPS` counts from, for example `2026-12-01T14:07:00Z` | unset |
-| `SYMPTOM_ID_START` | UTC ISO time from which every `symptom_report` whose first send is stamped at or after it carries `symptom_report_id` (`SR` and six digits, after `timestamp`), false-alarm reports included. The field is added at the first send, so it appears at this time, also on events queued before it (a queued `symptom_report` holds no placeholder). A resend repeats the first send byte for byte, so for up to `600` seconds after this time a resent report can still have no ID. With `UNIQUE_IDS` it comes from the lowest unused number, as the other IDs do, so the numbers are issued in ascending order; a false-alarm report and a regular report sent at overlapping times can reach the topic in swapped order. Otherwise it is random. The generator reads this setting at startup: after adding or changing it, restart the Deployment once; a pod started before this time turns the field on at this time without another restart. A value that does not parse stops the generator at startup (exit 2). Not in the ConfigMap template | unset |
+| `SYMPTOM_ID_START` | UTC ISO time from which every `symptom_report` whose first send is stamped at or after it carries `symptom_report_id` (`SR` and six digits, after `timestamp`), false-alarm reports included, and those reports have `schema_version` `"1.1"` (every other event, and every report without the ID, stays `"1.0"`). The field is added at the first send, so it appears at this time, also on events queued before it (a queued `symptom_report` holds no placeholder). A resend repeats the first send byte for byte, so for up to `600` seconds after this time a resent report can still have no ID. With `UNIQUE_IDS` it comes from the lowest unused number, as the other IDs do, so the numbers are issued in ascending order; a false-alarm report and a regular report sent at overlapping times can reach the topic in swapped order. Otherwise it is random. The generator reads this setting at startup: after adding or changing it, restart the Deployment once; a pod started before this time turns the field on at this time without another restart. A value that does not parse stops the generator at startup (exit 2). Not in the ConfigMap template | unset |
 
 | `LABEL_DELAY_HOURS` | Hours after a UTC hour ends before its labels are released to `events.<team>.outbreak_status`. Not in the ConfigMap template; add the key by hand and restart the Deployment | `12` |
 | `LABEL_STATE_TEAM` | Team whose Kafka holds the staff-only state topic (must be a key of `TEAM_BOOTSTRAP_SERVERS`) | `team00` |
