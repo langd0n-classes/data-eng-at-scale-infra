@@ -17,7 +17,7 @@ Event types:
 - **Emergency Incidents** — emergency events (placeholder)
 - **General Health Reports** — general reports (placeholder)
 
-All events include: `source: "event-generator"` and `schema_version: "1.0"`, except a `symptom_report` that carries `symptom_report_id`, which has `schema_version: "1.1"`
+All events include `source: "event-generator"`. `schema_version` is `"1.1"` on every event that carries `symptom_report_id`, and `"1.0"` on every other event.
 
 ---
 
