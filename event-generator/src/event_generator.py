@@ -116,10 +116,11 @@ LABEL_TICK_SECONDS = 15
 # Unique event IDs. Off by default. With UNIQUE_IDS=1 the generator reads its raw topic at
 # startup, marks every ID already used, and issues each new ID from the lowest unused number
 # in the same shape as before (a prefix and six digits). A failed read leaves the old random IDs.
+# symptom_report_id exists only from SYMPTOM_ID_START on (see below).
 UNIQUE_IDS = os.getenv('UNIQUE_IDS', '').strip().lower() in ('1', 'true', 'yes')
 ID_LOW, ID_HIGH = 100000, 999999
 ID_FIELDS = {'visit_id': 'V', 'admission_id': 'HA', 'vaccination_id': 'VAC',
-             'incident_id': 'EI', 'report_id': 'GHR'}
+             'incident_id': 'EI', 'report_id': 'GHR', 'symptom_report_id': 'SR'}
 ID_SCAN_SECONDS = 1800    # longest read of the raw topic at startup
 
 # Share of events sent a second time, byte for byte, soon after the first. 0 turns it off.
@@ -167,6 +168,13 @@ def _env_time(name: str):
 
 
 DUPLICATE_START = _env_time('DUPLICATE_START')
+
+# symptom_report events had no ID field. From SYMPTOM_ID_START (UTC; unset = off) every
+# symptom_report sent gets a symptom_report_id (SR and six digits), placed after timestamp. It is
+# added at the moment of sending, so the field appears at that time, also for events queued before
+# it. With UNIQUE_IDS it comes from the lowest unused number, like the other IDs.
+SYMPTOM_ID_START = _env_time('SYMPTOM_ID_START')
+SYMPTOM_ID_FIELD = 'symptom_report_id'
 
 
 def _duplicate_rate_steps() -> list:
@@ -1470,13 +1478,17 @@ class EventGenerator:
 
         It uses the baseline severity mix and no outbreak region skew, whatever the live state.
         It does not go through the pool, does not set emitted_state, and does not add to the
-        symptom burden. BAD_EVENT_RATE applies, as for every raw event.
+        symptom burden. BAD_EVENT_RATE applies, as for every raw event. From SYMPTOM_ID_START on it
+        carries a symptom_report_id, as the emit thread's symptom reports do.
         """
         if not self.producers:
             return False
         event = self.generate_symptom_report(baseline=True)
         event['region'] = region
-        event['timestamp'] = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(timezone.utc)
+        self._add_symptom_report_id(event, now)
+        self._assign_unique_ids(event)
+        event['timestamp'] = now.isoformat()
         event['source'] = 'event-generator'
         event['schema_version'] = '1.0'
         value = event
@@ -1980,6 +1992,21 @@ class EventGenerator:
         """A random ID. The pool builds events hours ahead, so this is a placeholder when UNIQUE_IDS is on."""
         return f"{prefix}{random.randint(ID_LOW, ID_HIGH)}"
 
+    def _add_symptom_report_id(self, event: dict, now: datetime) -> None:
+        """From SYMPTOM_ID_START on, give a symptom_report a placeholder symptom_report_id after timestamp.
+
+        _assign_unique_ids then replaces the placeholder when UNIQUE_IDS is on.
+        """
+        if SYMPTOM_ID_START is None or now < SYMPTOM_ID_START:
+            return
+        if event.get('event_type') != 'symptom_report' or SYMPTOM_ID_FIELD in event:
+            return
+        items = list(event.items())
+        at = next((i + 1 for i, (k, _) in enumerate(items) if k == 'timestamp'), len(items))
+        items.insert(at, (SYMPTOM_ID_FIELD, self._new_id(ID_FIELDS[SYMPTOM_ID_FIELD])))
+        event.clear()
+        event.update(items)
+
     def _assign_unique_ids(self, event: dict) -> None:
         """Replace each ID of the event with the next unused one, at the moment of sending.
 
@@ -2161,8 +2188,10 @@ class EventGenerator:
                 # Stamp the event when it is sent. The refill thread builds a
                 # 6-hour batch at once, so a build-time stamp put every event
                 # in a batch at the same moment.
+                _now = datetime.now(timezone.utc)
+                self._add_symptom_report_id(event, _now)
                 self._assign_unique_ids(event)
-                event['timestamp'] = datetime.now(timezone.utc).isoformat()
+                event['timestamp'] = _now.isoformat()
                 event['source'] = 'event-generator'
                 event['schema_version'] = '1.0'
 
@@ -2311,6 +2340,9 @@ class EventGenerator:
             Thread(target=self.false_alarm_thread_worker, daemon=True).start()
             logger.info(f"FalseAlarmThread started (from {format_ts(fa.start)}, p={fa.probability}/hour, "
                         f"{fa.minutes} min, {fa.events_per_minute} events/min)")
+
+        if SYMPTOM_ID_START is not None:
+            logger.info(f"[IDS] symptom_report events carry {SYMPTOM_ID_FIELD} from {format_ts(SYMPTOM_ID_START)}")
 
         # Start ReconnectThread (retries teams skipped at startup)
         Thread(target=self.reconnect_missing_teams_worker, daemon=True).start()

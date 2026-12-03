@@ -296,6 +296,7 @@ kubectl get pods -A | grep kafka-team
 {
   "event_type": "symptom_report",
   "timestamp": "2024-01-15T10:30:00.000Z",
+  "symptom_report_id": "SR123456",
   "patient_id": "P12345",
   "age": 35,
   "region": "Boston",
@@ -376,10 +377,11 @@ All configuration is done via `config.env`. Key settings:
 | `BED_PRESSURE_FACTOR` | Symptom burden effect on available beds | `0.8` |
 | `SYMPTOM_BURDEN_DECAY` | Exponential decay rate for symptom burden | `0.995` |
 | `BAD_EVENT_RATE` | Share of sent events that break the event contract (bad JSON, missing field, wrong type, unknown `event_type`, out-of-range age, bad timestamp); `0` turns it off. To change it on a running cluster, add the key to the generator ConfigMap and restart the Deployment | `0.0175` |
-| `UNIQUE_IDS` | `1` gives new events unique IDs, when the startup read below works. At startup the generator reads the raw topic of `LABEL_STATE_TEAM` (the first configured team if that one is not configured), marks every ID already used, and reads the end of the topic twice more to catch what an old pod wrote during the read. It assigns each `visit_id`, `admission_id`, `vaccination_id`, `incident_id`, and `report_id` from the lowest unused number at the moment of sending, in the same shape (prefix and six digits). The event pool builds events hours ahead, so a queued event holds a random placeholder until it is sent. Emission starts after the read (minutes), and `/ready` stays false until then. If the read fails, the generator logs an error and keeps the random IDs. Known limits: an ID that reached one team but not the scanned team can be issued again, and an ID an old pod sent in the last seconds before it stopped can be issued again. Once two pods both use `UNIQUE_IDS`, that overlap repeats the same next numbers for a few events, so set the Deployment strategy to `Recreate` before any restart after the first rollout. Each ID type has about 900,000 numbers; when one is used up, that type goes back to random IDs and logs an error. Not in the ConfigMap template; add the key by hand and restart the Deployment. `symptom_report` has no ID field | off |
+| `UNIQUE_IDS` | `1` gives new events unique IDs, when the startup read below works. At startup the generator reads the raw topic of `LABEL_STATE_TEAM` (the first configured team if that one is not configured), marks every ID already used, and reads the end of the topic twice more to catch what an old pod wrote during the read. It assigns each `visit_id`, `admission_id`, `vaccination_id`, `incident_id`, `report_id`, and `symptom_report_id` from the lowest unused number at the moment of sending, in the same shape (prefix and six digits). The event pool builds events hours ahead, so a queued event holds a random placeholder until it is sent. Emission starts after the read (minutes), and `/ready` stays false until then. If the read fails, the generator logs an error and keeps the random IDs. Known limits: an ID that reached one team but not the scanned team can be issued again, and an ID an old pod sent in the last seconds before it stopped can be issued again. Once two pods both use `UNIQUE_IDS`, that overlap repeats the same next numbers for a few events, so set the Deployment strategy to `Recreate` before any restart after the first rollout. Each ID type has about 900,000 numbers; when one is used up, that type goes back to random IDs and logs an error. Not in the ConfigMap template; add the key by hand and restart the Deployment. `symptom_report` has an ID field only from `SYMPTOM_ID_START` on | off |
 | `DUPLICATE_RATE` | Share of events sent a second time to every team, byte for byte (same timestamp), at most `600` seconds after the first send. An event is resent at most once. A team whose first send failed can receive the resend as its first copy. Not in the ConfigMap template | `0` |
 | `DUPLICATE_RATE_STEPS` | Changes `DUPLICATE_RATE` on a schedule: `<hours>=<rate>,<hours>=<rate>`, hours after `DUPLICATE_START`. From each step on the generator uses that rate; before the first step it uses `DUPLICATE_RATE`. Needs `DUPLICATE_START`. A value that does not parse, or an empty element, stops the generator at startup (exit 2). Example: `41.7=0.002,103.3=0.004`. Not in the ConfigMap template | unset |
 | `DUPLICATE_START` | UTC ISO time that `DUPLICATE_RATE_STEPS` counts from, for example `2026-12-01T14:07:00Z` | unset |
+| `SYMPTOM_ID_START` | UTC ISO time from which every `symptom_report` sent carries `symptom_report_id` (`SR` and six digits, after `timestamp`), false-alarm reports included. The field is added at the moment of sending, so it appears at this time, also on events queued before it. With `UNIQUE_IDS` it comes from the lowest unused number, as the other IDs do; otherwise it is random. A restart before this time changes nothing. A value that does not parse stops the generator at startup (exit 2). Not in the ConfigMap template | unset |
 
 | `LABEL_DELAY_HOURS` | Hours after a UTC hour ends before its labels are released to `events.<team>.outbreak_status`. Not in the ConfigMap template; add the key by hand and restart the Deployment | `12` |
 | `LABEL_STATE_TEAM` | Team whose Kafka holds the staff-only state topic (must be a key of `TEAM_BOOTSTRAP_SERVERS`) | `team00` |
@@ -604,7 +606,8 @@ unlimited retention, so students can re-read both for the rest of the term:
 
 ### Labeled history (staff, on demand, one team)
 
-> **IDs in the history are random.** `backfill_history.py` does not use `UNIQUE_IDS`: every
+> **IDs in the history are random.** `backfill_history.py` does not use `UNIQUE_IDS` and writes no
+> `symptom_report_id`: every
 > `visit_id`, `admission_id`, `vaccination_id`, `incident_id`, and `report_id` it writes is a random
 > prefix and six-digit number, so IDs repeat inside the history topic and can repeat IDs in the
 > raw topic. Never treat an event ID as unique across these topics.
