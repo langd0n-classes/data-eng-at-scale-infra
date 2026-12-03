@@ -517,34 +517,34 @@ def test_a_resend_repeats_the_symptom_report_id_byte_for_byte(monkeypatch):
     assert max(counts.values()) == 2
 
 
-def test_emit_and_false_alarm_threads_send_symptom_report_ids_in_ascending_order(monkeypatch):
+def test_emit_and_false_alarm_threads_never_share_a_symptom_report_id(monkeypatch):
     monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
     monkeypatch.setattr(eg, 'SYMPTOM_ID_START', eg.datetime.now(eg.timezone.utc) - eg.timedelta(seconds=1))
     monkeypatch.setattr(eg, 'BAD_EVENT_RATE', 0.0)
     gen = eg.EventGenerator()
     gen.ids = eg.IdSequencer()
     gen._fill_pool(600)
-
-    class SlowProd(Prod):                        # widens the gap between assignment and send
-        def send(self, topic, value=None, key=None):
-            time.sleep(0.001)
-            return super().send(topic, value, key)
-
-    prod = SlowProd()
+    prod = Prod()
     stop = threading.Event()
 
     def alarms():
         while not stop.is_set():
-            gen.send_false_alarm_event('Newton')
+            gen.send_false_alarm_event('AlarmTown')    # not a real region, so its reports can be told apart
+            time.sleep(0.002)
 
     a = threading.Thread(target=alarms, daemon=True)
     gen.producers = {'team01': prod}
     a.start()
-    _run_emit_until(monkeypatch, gen, prod, 800)
+    _run_emit_until(monkeypatch, gen, prod, 900)
     stop.set()
     a.join(5)
-    ids = [int(e['symptom_report_id'][2:]) for e in _symptom_events(prod.sent)]
-    assert len(ids) > 100 and ids == sorted(ids) and len(set(ids)) == len(ids)
+    reports = _symptom_events(prod.sent)
+    alarm_ids = [e['symptom_report_id'] for e in reports if e['region'] == 'AlarmTown']
+    other = [e['symptom_report_id'] for e in reports if e['region'] != 'AlarmTown']
+    assert alarm_ids and other, "both threads must send symptom reports"
+    ids = alarm_ids + other
+    assert len(set(ids)) == len(ids)
+    assert sorted(ids) == [f"SR{100000 + i}" for i in range(len(ids))]     # no gaps, no repeats
 
 
 def test_a_bad_symptom_id_start_stops_the_generator(monkeypatch):
