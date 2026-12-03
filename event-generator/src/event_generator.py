@@ -1448,6 +1448,9 @@ class EventGenerator:
         self.emitted_state = None
         self._topics_ready = set()   # teams whose label topic has unlimited retention
         self.ids = None              # IdSequencer once the startup read of the raw topic works
+        # Held from ID assignment to the send, so that the emit and false-alarm threads send
+        # their symptom_report_ids in ascending order.
+        self.send_lock = Lock()
         self.emitting = False        # True once the refill and emit threads run
         self._topic_failures = {}
         self.labels = self._build_label_service()
@@ -1485,20 +1488,21 @@ class EventGenerator:
             return False
         event = self.generate_symptom_report(baseline=True)
         event['region'] = region
-        now = datetime.now(timezone.utc)
-        self._add_symptom_report_id(event, now)
-        self._assign_unique_ids(event)
-        event['timestamp'] = now.isoformat()
-        event['source'] = 'event-generator'
-        event['schema_version'] = '1.0'
-        value = event
-        if BAD_EVENT_RATE and random.random() < BAD_EVENT_RATE:
-            value = make_bad_event(event)
-        for team_id, producer in list(self.producers.items()):
-            try:
-                producer.send(raw_topic(team_id), value=value)
-            except Exception as e:
-                logger.error(f"[FALSE_ALARM] Error sending to {team_id}: {e}")
+        with self.send_lock:
+            now = datetime.now(timezone.utc)
+            self._add_symptom_report_id(event, now)
+            self._assign_unique_ids(event)
+            event['timestamp'] = now.isoformat()
+            event['source'] = 'event-generator'
+            event['schema_version'] = '1.0'
+            value = event
+            if BAD_EVENT_RATE and random.random() < BAD_EVENT_RATE:
+                value = make_bad_event(event)
+            for team_id, producer in list(self.producers.items()):
+                try:
+                    producer.send(raw_topic(team_id), value=value)
+                except Exception as e:
+                    logger.error(f"[FALSE_ALARM] Error sending to {team_id}: {e}")
         return True
 
     def false_alarm_thread_worker(self):
@@ -2188,23 +2192,24 @@ class EventGenerator:
                 # Stamp the event when it is sent. The refill thread builds a
                 # 6-hour batch at once, so a build-time stamp put every event
                 # in a batch at the same moment.
-                _now = datetime.now(timezone.utc)
-                self._add_symptom_report_id(event, _now)
-                self._assign_unique_ids(event)
-                event['timestamp'] = _now.isoformat()
-                event['source'] = 'event-generator'
-                event['schema_version'] = '1.0'
+                with self.send_lock:
+                    _now = datetime.now(timezone.utc)
+                    self._add_symptom_report_id(event, _now)
+                    self._assign_unique_ids(event)
+                    event['timestamp'] = _now.isoformat()
+                    event['source'] = 'event-generator'
+                    event['schema_version'] = '1.0'
 
-                # Every team gets the same value, so a bad event is the same
-                # for all teams.
-                value = event
-                if BAD_EVENT_RATE and random.random() < BAD_EVENT_RATE:
-                    value = make_bad_event(event)
-                    bad_count += 1
+                    # Every team gets the same value, so a bad event is the same
+                    # for all teams.
+                    value = event
+                    if BAD_EVENT_RATE and random.random() < BAD_EVENT_RATE:
+                        value = make_bad_event(event)
+                        bad_count += 1
 
-                # Send to all teams
-                _first_sent = time.monotonic()
-                self._send_to_all_teams(value, failed_sends)
+                    # Send to all teams
+                    _first_sent = time.monotonic()
+                    self._send_to_all_teams(value, failed_sends)
 
                 # Send an earlier good event a second time, unchanged, now and then.
                 # An event is resent at most once, and only within DUPLICATE_WINDOW_SECONDS of its first send.

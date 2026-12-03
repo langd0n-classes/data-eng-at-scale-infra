@@ -479,14 +479,72 @@ def test_false_alarm_symptom_reports_get_ids_after_the_start_time(monkeypatch):
     assert [e['symptom_report_id'] for e in sent[1:]] == ['SR100000', 'SR100001']
 
 
-def test_a_resend_repeats_the_symptom_report_id(monkeypatch):
+class ByteProd(Prod):
+    """Serializes as the production producer does (no sorted keys), so a reordered field shows."""
+
+    def send(self, topic, value=None, key=None):
+        self.sent.append((topic, key, value if isinstance(value, bytes) else json.dumps(value)))
+        return Fut()
+
+
+def test_a_resend_repeats_the_symptom_report_id_byte_for_byte(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
     monkeypatch.setattr(eg, 'SYMPTOM_ID_START', eg.datetime.now(eg.timezone.utc) - eg.timedelta(seconds=1))
-    sent = _run_emit(monkeypatch, 0.3, 300)
-    counts = collections.Counter(v for _, _, v in sent)
-    reports = [json.loads(v) for v in counts if json.loads(v).get('event_type') == 'symptom_report']
-    assert reports and all('symptom_report_id' in e for e in reports)
-    # without a sequencer the IDs are random placeholders; a resend is byte for byte the same event
+    gen = eg.EventGenerator()
+    gen.ids = eg.IdSequencer()
+    gen._fill_pool(400)
+    prod = ByteProd()
+    monkeypatch.setattr(eg, 'EVENT_RATE_PER_SEC', 1000.0)
+    monkeypatch.setattr(eg, 'BAD_EVENT_RATE', 0.0)
+    monkeypatch.setattr(eg, 'DUPLICATE_RATE', 0.3)
+    gen.producers = {'team01': prod}
+    gen.running = True
+    t = threading.Thread(target=gen.emit_thread_worker, daemon=True)
+    t.start()
+    deadline = time.time() + 30
+    while gen.event_pool.qsize() and time.time() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.2)
+    gen.running = False
+    t.join(5)
+    counts = collections.Counter(v for _, _, v in prod.sent)
+    resent = [json.loads(v) for v, c in counts.items() if c == 2]
+    resent_reports = [e for e in resent if e.get('event_type') == 'symptom_report']
+    assert resent_reports, "a 30% rate over 400 events must resend some symptom reports"
+    assert all(e['symptom_report_id'].startswith('SR') for e in resent_reports)
+    ids = [json.loads(v)['symptom_report_id'] for v in counts if json.loads(v).get('event_type') == 'symptom_report']
+    assert len(ids) == len(set(ids))               # each first send has its own ID
     assert max(counts.values()) == 2
+
+
+def test_emit_and_false_alarm_threads_send_symptom_report_ids_in_ascending_order(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    monkeypatch.setattr(eg, 'SYMPTOM_ID_START', eg.datetime.now(eg.timezone.utc) - eg.timedelta(seconds=1))
+    monkeypatch.setattr(eg, 'BAD_EVENT_RATE', 0.0)
+    gen = eg.EventGenerator()
+    gen.ids = eg.IdSequencer()
+    gen._fill_pool(600)
+
+    class SlowProd(Prod):                        # widens the gap between assignment and send
+        def send(self, topic, value=None, key=None):
+            time.sleep(0.001)
+            return super().send(topic, value, key)
+
+    prod = SlowProd()
+    stop = threading.Event()
+
+    def alarms():
+        while not stop.is_set():
+            gen.send_false_alarm_event('Newton')
+
+    a = threading.Thread(target=alarms, daemon=True)
+    gen.producers = {'team01': prod}
+    a.start()
+    _run_emit_until(monkeypatch, gen, prod, 800)
+    stop.set()
+    a.join(5)
+    ids = [int(e['symptom_report_id'][2:]) for e in _symptom_events(prod.sent)]
+    assert len(ids) > 100 and ids == sorted(ids) and len(set(ids)) == len(ids)
 
 
 def test_a_bad_symptom_id_start_stops_the_generator(monkeypatch):

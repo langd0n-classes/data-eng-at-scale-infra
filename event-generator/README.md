@@ -381,7 +381,7 @@ All configuration is done via `config.env`. Key settings:
 | `DUPLICATE_RATE` | Share of events sent a second time to every team, byte for byte (same timestamp), at most `600` seconds after the first send. An event is resent at most once. A team whose first send failed can receive the resend as its first copy. Not in the ConfigMap template | `0` |
 | `DUPLICATE_RATE_STEPS` | Changes `DUPLICATE_RATE` on a schedule: `<hours>=<rate>,<hours>=<rate>`, hours after `DUPLICATE_START`. From each step on the generator uses that rate; before the first step it uses `DUPLICATE_RATE`. Needs `DUPLICATE_START`. A value that does not parse, or an empty element, stops the generator at startup (exit 2). Example: `41.7=0.002,103.3=0.004`. Not in the ConfigMap template | unset |
 | `DUPLICATE_START` | UTC ISO time that `DUPLICATE_RATE_STEPS` counts from, for example `2026-12-01T14:07:00Z` | unset |
-| `SYMPTOM_ID_START` | UTC ISO time from which every `symptom_report` sent carries `symptom_report_id` (`SR` and six digits, after `timestamp`), false-alarm reports included. The field is added at the moment of sending, so it appears at this time, also on events queued before it. With `UNIQUE_IDS` it comes from the lowest unused number, as the other IDs do; otherwise it is random. A restart before this time changes nothing. A value that does not parse stops the generator at startup (exit 2). Not in the ConfigMap template | unset |
+| `SYMPTOM_ID_START` | UTC ISO time from which every `symptom_report` sent for the first time carries `symptom_report_id` (`SR` and six digits, after `timestamp`), false-alarm reports included. The field is added at the first send, so it appears at this time, also on events queued before it (a queued `symptom_report` holds no placeholder). A resend repeats the first send byte for byte, so for up to `600` seconds after this time a resent report can still have no ID. With `UNIQUE_IDS` it comes from the lowest unused number, as the other IDs do, and IDs reach the topic in ascending order; otherwise it is random. A restart before this time changes nothing. A value that does not parse stops the generator at startup (exit 2). Not in the ConfigMap template | unset |
 
 | `LABEL_DELAY_HOURS` | Hours after a UTC hour ends before its labels are released to `events.<team>.outbreak_status`. Not in the ConfigMap template; add the key by hand and restart the Deployment | `12` |
 | `LABEL_STATE_TEAM` | Team whose Kafka holds the staff-only state topic (must be a key of `TEAM_BOOTSTRAP_SERVERS`) | `team00` |
@@ -615,7 +615,7 @@ unlimited retention, so students can re-read both for the rest of the term:
 `backfill_history.py` is in the same image. It simulates the generator over a past UTC range
 with a simulated clock and a fixed seed, and writes to one team's Kafka:
 
-- `events.<team>.history`: the events (same schema, same pacing and distributions as live, no bad events)
+- `events.<team>.history`: the events (same schema as live without `symptom_report_id`, same pacing and distributions, no bad events)
 - `events.<team>.outbreak_status`: the label of every region-hour in the range, `released_at` = time of the run
 
 Defaults: the 14 days ending `2026-11-09T00:00:00Z` (about 980,000 events at 1.5 events/s), seed 551.
