@@ -377,3 +377,178 @@ def test_a_resend_stops_queueing_after_its_deadline(monkeypatch):
     assert not first.sent and not second.sent
     gen._send_to_all_teams({'a': 1}, {}, deadline=time.monotonic() + 60)
     assert len(first.sent) == 1 and len(second.sent) == 1
+
+
+# symptom_report_id: off until SYMPTOM_ID_START, then added at the moment of sending.
+
+def _symptom_events(sent):
+    return [json.loads(v) for _, _, v in sent if json.loads(v).get('event_type') == 'symptom_report']
+
+
+def _run_emit_until(monkeypatch, gen, prod, n_sent):
+    monkeypatch.setattr(eg, 'EVENT_RATE_PER_SEC', 1000.0)
+    monkeypatch.setattr(eg, 'BAD_EVENT_RATE', 0.0)
+    monkeypatch.setattr(eg, 'DUPLICATE_RATE', 0.0)
+    gen.producers = {'team01': prod}
+    gen.running = True
+    t = threading.Thread(target=gen.emit_thread_worker, daemon=True)
+    t.start()
+    deadline = time.time() + 30
+    while len(prod.sent) < n_sent and time.time() < deadline:
+        time.sleep(0.01)
+    gen.running = False
+    t.join(5)
+
+
+def test_symptom_reports_have_no_id_before_the_start_time(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    monkeypatch.setattr(eg, 'SYMPTOM_ID_START', eg.datetime.now(eg.timezone.utc) + eg.timedelta(hours=1))
+    gen = eg.EventGenerator()
+    gen.ids = eg.IdSequencer()
+    gen._fill_pool(300)
+    prod = Prod()
+    _run_emit_until(monkeypatch, gen, prod, 200)
+    reports = _symptom_events(prod.sent)
+    assert reports and all('symptom_report_id' not in e for e in reports)
+    assert gen.ids.next('SR') == 'SR100000'    # nothing was issued
+
+
+def test_symptom_reports_have_no_id_when_the_start_time_is_unset(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    monkeypatch.setattr(eg, 'SYMPTOM_ID_START', None)
+    gen = eg.EventGenerator()
+    ev = gen.generate_symptom_report()
+    gen._add_symptom_report_id(ev, eg.datetime.now(eg.timezone.utc))
+    assert 'symptom_report_id' not in ev
+
+
+def test_queued_symptom_reports_get_unique_ascending_ids_after_the_start_time(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    gen = eg.EventGenerator()
+    gen.ids = eg.IdSequencer()
+    gen._fill_pool(300)                        # queued before the start time
+    monkeypatch.setattr(eg, 'SYMPTOM_ID_START', eg.datetime.now(eg.timezone.utc) - eg.timedelta(seconds=1))
+    prod = Prod()
+    _run_emit_until(monkeypatch, gen, prod, 300)
+    reports = _symptom_events(prod.sent)
+    ids = [e['symptom_report_id'] for e in reports]
+    assert ids and len(ids) == len(reports)
+    assert ids == [f"SR{100000 + i}" for i in range(len(ids))]     # lowest unused, in send order
+    other = [json.loads(v) for _, _, v in prod.sent if json.loads(v).get('event_type') != 'symptom_report']
+    assert all('symptom_report_id' not in e for e in other)
+
+
+def test_symptom_report_id_follows_timestamp_in_the_event():
+    gen = eg.EventGenerator.__new__(eg.EventGenerator)
+    gen.ids = None
+    ev = {'event_type': 'symptom_report', 'timestamp': 't', 'patient_id': 'P12345', 'age': 30}
+    import unittest.mock as um
+    with um.patch.object(eg, 'SYMPTOM_ID_START', eg.datetime(2026, 12, 4, tzinfo=eg.timezone.utc)):
+        gen._add_symptom_report_id(ev, eg.datetime(2026, 12, 4, tzinfo=eg.timezone.utc))
+    assert list(ev)[:3] == ['event_type', 'timestamp', 'symptom_report_id']
+    assert ev['symptom_report_id'].startswith('SR') and len(ev['symptom_report_id']) == 8
+    before = dict(ev)
+    with um.patch.object(eg, 'SYMPTOM_ID_START', eg.datetime(2026, 12, 4, tzinfo=eg.timezone.utc)):
+        gen._add_symptom_report_id(ev, eg.datetime(2026, 12, 5, tzinfo=eg.timezone.utc))
+    assert ev == before                        # never replaced once set (a resend keeps its ID)
+
+
+def test_the_startup_read_marks_symptom_report_ids():
+    seq = eg.IdSequencer()
+    for n in (100000, 100001, 100003):
+        seq.mark_event({'event_type': 'symptom_report', 'symptom_report_id': f"SR{n}"})
+    seq.mark_event({'report_id': 'SR100002'})          # another field's value is not an SR ID
+    assert [seq.next('SR') for _ in range(2)] == ['SR100002', 'SR100004']
+    assert seq.next('GHR') == 'GHR100000'
+
+
+def test_false_alarm_symptom_reports_get_ids_after_the_start_time(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    monkeypatch.setattr(eg, 'BAD_EVENT_RATE', 0.0)
+    gen = eg.EventGenerator()
+    gen.ids = eg.IdSequencer()
+    prod = Prod()
+    gen.producers = {'team01': prod}
+    monkeypatch.setattr(eg, 'SYMPTOM_ID_START', eg.datetime.now(eg.timezone.utc) + eg.timedelta(hours=1))
+    gen.send_false_alarm_event('Newton')
+    monkeypatch.setattr(eg, 'SYMPTOM_ID_START', eg.datetime.now(eg.timezone.utc) - eg.timedelta(seconds=1))
+    gen.send_false_alarm_event('Newton')
+    gen.send_false_alarm_event('Newton')
+    sent = [json.loads(v) for _, _, v in prod.sent]
+    assert 'symptom_report_id' not in sent[0]
+    assert [e['symptom_report_id'] for e in sent[1:]] == ['SR100000', 'SR100001']
+
+
+class ByteProd(Prod):
+    """Serializes as the production producer does (no sorted keys), so a reordered field shows."""
+
+    def send(self, topic, value=None, key=None):
+        self.sent.append((topic, key, value if isinstance(value, bytes) else json.dumps(value)))
+        return Fut()
+
+
+def test_a_resend_repeats_the_symptom_report_id_byte_for_byte(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    monkeypatch.setattr(eg, 'SYMPTOM_ID_START', eg.datetime.now(eg.timezone.utc) - eg.timedelta(seconds=1))
+    gen = eg.EventGenerator()
+    gen.ids = eg.IdSequencer()
+    gen._fill_pool(400)
+    prod = ByteProd()
+    monkeypatch.setattr(eg, 'EVENT_RATE_PER_SEC', 1000.0)
+    monkeypatch.setattr(eg, 'BAD_EVENT_RATE', 0.0)
+    monkeypatch.setattr(eg, 'DUPLICATE_RATE', 0.3)
+    gen.producers = {'team01': prod}
+    gen.running = True
+    t = threading.Thread(target=gen.emit_thread_worker, daemon=True)
+    t.start()
+    deadline = time.time() + 30
+    while gen.event_pool.qsize() and time.time() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.2)
+    gen.running = False
+    t.join(5)
+    counts = collections.Counter(v for _, _, v in prod.sent)
+    resent = [json.loads(v) for v, c in counts.items() if c == 2]
+    resent_reports = [e for e in resent if e.get('event_type') == 'symptom_report']
+    assert resent_reports, "a 30% rate over 400 events must resend some symptom reports"
+    assert all(e['symptom_report_id'].startswith('SR') for e in resent_reports)
+    ids = [json.loads(v)['symptom_report_id'] for v in counts if json.loads(v).get('event_type') == 'symptom_report']
+    assert len(ids) == len(set(ids))               # each first send has its own ID
+    assert max(counts.values()) == 2
+
+
+def test_emit_and_false_alarm_threads_never_share_a_symptom_report_id(monkeypatch):
+    monkeypatch.setattr(eg, 'TEAM_KAFKA_MAPPING', {})
+    monkeypatch.setattr(eg, 'SYMPTOM_ID_START', eg.datetime.now(eg.timezone.utc) - eg.timedelta(seconds=1))
+    monkeypatch.setattr(eg, 'BAD_EVENT_RATE', 0.0)
+    gen = eg.EventGenerator()
+    gen.ids = eg.IdSequencer()
+    gen._fill_pool(600)
+    prod = Prod()
+    stop = threading.Event()
+
+    def alarms():
+        while not stop.is_set():
+            gen.send_false_alarm_event('AlarmTown')    # not a real region, so its reports can be told apart
+            time.sleep(0.002)
+
+    a = threading.Thread(target=alarms, daemon=True)
+    gen.producers = {'team01': prod}
+    a.start()
+    _run_emit_until(monkeypatch, gen, prod, 900)
+    stop.set()
+    a.join(5)
+    reports = _symptom_events(prod.sent)
+    alarm_ids = [e['symptom_report_id'] for e in reports if e['region'] == 'AlarmTown']
+    other = [e['symptom_report_id'] for e in reports if e['region'] != 'AlarmTown']
+    assert alarm_ids and other, "both threads must send symptom reports"
+    ids = alarm_ids + other
+    assert len(set(ids)) == len(ids)
+    assert sorted(ids) == [f"SR{100000 + i}" for i in range(len(ids))]     # no gaps, no repeats
+
+
+def test_a_bad_symptom_id_start_stops_the_generator(monkeypatch):
+    errors = []
+    monkeypatch.setattr(eg, 'CONFIG_ERRORS', errors)
+    monkeypatch.setenv('SYMPTOM_ID_START', 'tonight')
+    assert eg._env_time('SYMPTOM_ID_START') is None and len(errors) == 1
