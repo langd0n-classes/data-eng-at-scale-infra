@@ -87,14 +87,15 @@ verify the node again as below.
 
 ## Verify a node again
 
-Taint the node first, then remove the label. Removing the label alone runs the
+Check that no verifier pod is on the node, taint it, then remove the label. Removing the label alone runs the
 check but does not keep pods off the node while it runs.
 
 ```bash
-kubectl taint node NODE node-verifier/unverified=:NoSchedule
-# No verifier pod may be left on the node. An old one could release the node
-# with the old registry list. Wait until this prints nothing:
+# No verifier pod may be left on the node. An old one could remove the new
+# taint or release the node with the old registry list. Wait until this
+# prints nothing:
 kubectl -n node-verifier get pods --field-selector spec.nodeName=NODE --no-headers
+kubectl taint node NODE node-verifier/unverified=:NoSchedule
 kubectl label node NODE node-verifier/verified-
 ```
 
