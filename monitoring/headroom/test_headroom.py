@@ -51,7 +51,7 @@ class Quantity(unittest.TestCase):
         self.assertEqual(h.parse_quantity(None), 0)
 
     def test_rejects_bad_syntax(self):
-        for bad in ("nan", "inf", "1Xi", "", "1.2.3", "Gi"):
+        for bad in ("nan", "inf", "1Xi", "", "1.2.3", "Gi", "-1", "-0.0001", "1e30", "1e999999", "9Ei"):
             with self.assertRaises(h.QuantityError, msg=bad):
                 h.parse_quantity(bad)
 
@@ -75,10 +75,15 @@ class PodRequests(unittest.TestCase):
         self.assertEqual(h.pod_requests(p)["cpu"], 150)
 
     def test_pod_level_replaces_container_sum(self):
-        p = pod("p", "n", cpu="2", memory="1Gi", pod_level={"cpu": "500m"}, overhead={"cpu": "10m"})
+        # The API requires pod-level requests >= the container requests.
+        p = pod("p", "n", cpu="2", memory="1Gi", pod_level={"cpu": "3"}, overhead={"cpu": "10m"})
         r = h.pod_requests(p)
-        self.assertEqual(r["cpu"], 510)
+        self.assertEqual(r["cpu"], 3010)
         self.assertEqual(r["memory"], 2 ** 30)
+
+    def test_rounds_once(self):
+        p = pod("p", "n", memory="0.5", overhead={"memory": "0.5"})
+        self.assertEqual(h.pod_requests(p)["memory"], 1)
 
 
 class Summary(unittest.TestCase):
@@ -135,7 +140,8 @@ class Cli(unittest.TestCase):
         self.assertEqual(rc, 1)
 
     def test_bad_request_is_error(self):
-        for args in (["--cpu", "-1"], ["--memory", "nan"], ["--cpu", "lots"]):
+        for args in (["--cpu=-1"], ["--cpu=-0.0001"], ["--cpu", "1e30"], ["--cpu", "1e999999"],
+                     ["--memory", "nan"], ["--cpu", "lots"]):
             rc, _, err = self.run_cli([node("a")], [], *args)
             self.assertEqual(rc, 2, args)
             self.assertIn("headroom:", err)
@@ -144,6 +150,12 @@ class Cli(unittest.TestCase):
         rc, _, _ = self.run_cli([{"status": {}}], [], "--cpu", "1m")
         self.assertEqual(rc, 2)
         rc, _, _ = self.run_cli([node("a")], [{"spec": {"nodeName": "a"}, "metadata": None}])
+        self.assertEqual(rc, 2)
+        rc, _, _ = self.run_cli({}, [])
+        self.assertEqual(rc, 2)
+        bad = node("a")
+        bad["metadata"]["name"] = 7
+        rc, _, _ = self.run_cli([bad], [])
         self.assertEqual(rc, 2)
 
 

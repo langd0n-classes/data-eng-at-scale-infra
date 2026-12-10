@@ -6,15 +6,16 @@
 #   pass case: worker 1 is verified, untainted and labeled, and keeps its
 #              other taint; a test pod schedules there.
 #   fail case: a copy of the DaemonSet with an unreachable registry keeps
-#              worker 2 tainted; a test pod is not scheduled.
+#              worker 2 tainted; a test pod is not scheduled there, and the
+#              same pod with a toleration for the taint is.
 #
-# Usage: kind-test.sh [cluster-name]   (default: node-verifier-test-<pid>)
+# Usage: kind-test.sh
 # Needs kind, kubectl, python3 and a container runtime that kind supports. For
-# podman, set KIND_EXPERIMENTAL_PROVIDER=podman. The script refuses a name that
-# already exists, and deletes the cluster it created at the end.
+# podman, set KIND_EXPERIMENTAL_PROVIDER=podman. The script makes a cluster
+# with a new random name and deletes only that cluster at the end.
 set -euo pipefail
 
-NAME=${1:-node-verifier-test-$$}
+NAME=node-verifier-test-$(date +%s)-$$-$RANDOM
 HERE=$(cd "$(dirname "$0")" && pwd)
 CTX=kind-$NAME
 TAINT=node-verifier/unverified
@@ -129,7 +130,10 @@ for _ in $(seq 1 24); do
   sleep 5
 done
 case $reason in ErrImagePull|ImagePullBackOff) ;; *) fail "blocked pod reason is '$reason'";; esac
-has_taint "$(taints_of "$FAIL_NODE")" "$TAINT:NoSchedule" || fail "fail node lost the taint"
+# The verifier taint must be the fail node's only scheduling taint, so the
+# probe below can be blocked by nothing else.
+blocking=$(taints_of "$FAIL_NODE" | grep -E ':(NoSchedule|NoExecute)$' || true)
+[ "$blocking" = "$TAINT:NoSchedule" ] || fail "fail node scheduling taints are '$blocking'"
 [ -z "$(k get node "$FAIL_NODE" -o jsonpath="{.metadata.labels.node-verifier/verified}")" ] \
   || fail "fail node labeled verified"
 echo "ok: fail node keeps the taint ($reason)"
@@ -150,9 +154,14 @@ for _ in $(seq 1 12); do
 done
 [ -z "$(k get pod probe-fail -o jsonpath='{.spec.nodeName}')" ] \
   || fail "probe pod was bound to the fail node"
-# The scheduler message names no taint key. The fail node's only taint is the
-# verifier taint (checked above), so "untolerated taint" here means that one.
 grep -q "untolerated taint" <<<"$msg" || fail "no FailedScheduling event for a taint: '$msg'"
-echo "ok: pod runs on the pass node and is not scheduled on the fail node"
+# Control: the same pod with a toleration for the verifier taint is bound to
+# the fail node, so that taint alone kept the first probe off.
+k run probe-tolerates --image=docker.io/library/busybox:1.36 --restart=Never \
+  --overrides="{\"spec\":{\"nodeSelector\":{\"kubernetes.io/hostname\":\"$FAIL_NODE\"},\"tolerations\":[{\"key\":\"$TAINT\",\"operator\":\"Exists\",\"effect\":\"NoSchedule\"}]}}" \
+  -- true >/dev/null
+k wait pod/probe-tolerates --for=jsonpath='{.spec.nodeName}'="$FAIL_NODE" --timeout=60s >/dev/null \
+  || fail "a pod that tolerates the verifier taint was not scheduled on the fail node"
+echo "ok: pod runs on the pass node; on the fail node only a pod that tolerates the taint is scheduled"
 
 echo "PASS"

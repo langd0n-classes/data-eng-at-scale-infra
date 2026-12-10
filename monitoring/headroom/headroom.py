@@ -20,7 +20,7 @@ import re
 import subprocess
 import sys
 from collections import defaultdict
-from decimal import ROUND_CEILING, Decimal, InvalidOperation
+from decimal import ROUND_CEILING, Decimal
 
 # Kubernetes quantity: a signed decimal number, then an exponent, a binary
 # suffix, or a decimal suffix. "1E" is exa; "1E3" is an exponent.
@@ -30,6 +30,8 @@ _BINARY = {"Ki": 1, "Mi": 2, "Gi": 3, "Ti": 4, "Pi": 5, "Ei": 6}
 _DECIMAL = {"n": -9, "u": -6, "m": -3, "k": 3, "M": 6, "G": 9, "T": 12, "P": 15, "E": 18}
 GIB = 2 ** 30
 RESOURCES = ("cpu", "memory")
+# Largest value Kubernetes stores for a quantity (int64 in its base unit).
+_MAX = Decimal(2 ** 63 - 1)
 
 
 class QuantityError(ValueError):
@@ -47,11 +49,17 @@ def parse_quantity(q):
     number, exp, binary, dec = m.groups()
     value = Decimal(number)
     if exp:
+        if abs(int(exp[1:])) > 30:
+            raise QuantityError(f"quantity out of range: {q!r}")
         value = value.scaleb(int(exp[1:]))
     elif binary:
         value *= Decimal(1024) ** _BINARY[binary]
     elif dec:
         value = value.scaleb(_DECIMAL[dec])
+    if value < 0:
+        raise QuantityError(f"quantity must not be negative: {q!r}")
+    if value > _MAX:
+        raise QuantityError(f"quantity out of range: {q!r}")
     return value
 
 
@@ -63,7 +71,7 @@ def to_int(res, value):
 
 
 def _request(container, res):
-    return to_int(res, parse_quantity(((container.get("resources") or {}).get("requests") or {}).get(res)))
+    return parse_quantity(((container.get("resources") or {}).get("requests") or {}).get(res))
 
 
 def pod_requests(pod):
@@ -75,16 +83,17 @@ def pod_requests(pod):
     sidecars started before it. The pod needs the larger of the biggest init
     step and (containers + all sidecars). A pod-level spec.resources.requests
     value replaces that result for its resource. spec.overhead is added on top.
+    The sum is exact; it is rounded up once, at the end.
     """
     spec = pod.get("spec") or {}
     pod_level = (spec.get("resources") or {}).get("requests") or {}
     out = {}
     for res in RESOURCES:
         if res in pod_level:
-            base = to_int(res, parse_quantity(pod_level[res]))
+            base = parse_quantity(pod_level[res])
         else:
-            regular = sum(_request(c, res) for c in spec.get("containers") or [])
-            sidecars, init_peak = 0, 0
+            regular = sum((_request(c, res) for c in spec.get("containers") or []), Decimal(0))
+            sidecars, init_peak = Decimal(0), Decimal(0)
             for c in spec.get("initContainers") or []:
                 r = _request(c, res)
                 if c.get("restartPolicy") == "Always":
@@ -92,7 +101,7 @@ def pod_requests(pod):
                 else:
                     init_peak = max(init_peak, r + sidecars)
             base = max(init_peak, regular + sidecars)
-        out[res] = base + to_int(res, parse_quantity((spec.get("overhead") or {}).get(res)))
+        out[res] = to_int(res, base + parse_quantity((spec.get("overhead") or {}).get(res)))
     return out
 
 
@@ -191,6 +200,16 @@ def load_items(path):
         return json.load(f)["items"]
 
 
+def check_items(kind, items):
+    """Reject saved data that is not a list of named objects."""
+    if not isinstance(items, list):
+        raise ValueError(f"{kind}: items is not a list")
+    for i, obj in enumerate(items):
+        if not isinstance(obj, dict) or not isinstance(obj.get("metadata"), dict) \
+                or not isinstance(obj["metadata"].get("name"), str):
+            raise ValueError(f"{kind}: item {i} has no metadata.name")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--cpu", default="500m", help="pod size for the fit check (default 500m)")
@@ -204,16 +223,16 @@ def main(argv=None):
     try:
         cpu = to_int("cpu", parse_quantity(a.cpu))
         memory = to_int("memory", parse_quantity(a.memory))
-        if cpu < 0 or memory < 0:
-            raise QuantityError("--cpu and --memory must not be negative")
         nodes = load_items(a.nodes_json) if a.nodes_json else kubectl_json(["get", "nodes"], a.kubectl, a.context)
         pods = load_items(a.pods_json) if a.pods_json else kubectl_json(["get", "pods", "-A"], a.kubectl, a.context)
+        check_items("nodes", nodes)
+        check_items("pods", pods)
         rows, by_ns = summarize(nodes, pods)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, InvalidOperation,
+        text, ok = report(rows, by_ns, cpu, memory, a.top)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError,
             subprocess.CalledProcessError) as e:
         print(f"headroom: {type(e).__name__}: {e}", file=sys.stderr)
         return 2
-    text, ok = report(rows, by_ns, cpu, memory, a.top)
     print(text)
     return 0 if ok else 1
 

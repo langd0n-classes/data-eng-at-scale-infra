@@ -32,10 +32,12 @@ nodes and pods in all namespaces.
 - A node is schedulable when it is `Ready`, not cordoned, and has no
   `NoSchedule` or `NoExecute` taint. Tolerations are not checked, so a pod
   that tolerates a node's taint may still fit there.
-- Pod requests: the larger of the biggest init container and the sum of the
-  app containers, with restartable init containers (sidecars) added. A
-  pod-level `spec.resources.requests` value replaces that sum. `spec.overhead`
-  is added. CPU rounds up to millicores and memory to bytes.
+- Pod requests: init containers run in order. Each regular init container
+  needs its own request plus the sidecars (restartable init containers)
+  started before it. The app containers need their sum plus all sidecars. The
+  pod request is the largest of these. A pod-level `spec.resources.requests`
+  value replaces it. `spec.overhead` is added, then CPU rounds up to
+  millicores and memory to bytes.
 - Only pods bound to a listed node and not in phase `Succeeded` or `Failed`
   count. Namespace totals use the same pods, so they leave out unscheduled
   pods.

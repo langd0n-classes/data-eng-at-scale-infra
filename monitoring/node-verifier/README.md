@@ -32,11 +32,9 @@ backoff, so the node is released if the registry starts to answer.
 kubectl apply -f monitoring/node-verifier/node-verifier.yaml
 ```
 
-Mark the nodes you already trust, so the DaemonSet does not run on them:
-
-```bash
-kubectl label node --all node-verifier/verified=true
-```
+The DaemonSet runs once on each existing node and labels it. Existing nodes
+have no taint, so they keep taking pods while it runs; a verifier pod stuck in
+`Init:ImagePullBackOff` there shows a node that cannot reach a registry.
 
 Then make new nodes join with the taint. Without the taint the verifier still
 runs and labels the node, but it does not hold pods off the node.
@@ -61,15 +59,16 @@ Kind: put the `JoinConfiguration` above in a worker's `kubeadmConfigPatches`
 (see `kind-test.sh`).
 
 Managed node pools: most providers let a node pool template set initial
-taints and labels. Set the taint there. Check that the provider does not
-re-apply template taints to existing nodes on update, or the verifier will
-run again on every node.
+taints and labels. Set the taint there. Check whether the provider re-applies
+template taints to existing nodes on update. If it does, verified nodes get
+the taint back and stay tainted until you remove their label (see "Verify a
+node again").
 
 ## Check status
 
 ```bash
 # Nodes still waiting, and their verifier pods
-kubectl get nodes -l '!node-verifier/verified'
+kubectl get nodes -l 'node-verifier/verified!=true'
 kubectl get pods -n node-verifier -o wide
 
 # Which registry failed
@@ -83,7 +82,9 @@ registry your workloads pull from. Keep `imagePullPolicy: Always`; without it a
 cached image passes the check.
 
 A change applies to new nodes only. Nodes already labeled verified are not
-checked again. To check one, verify it again as below.
+checked again. To check one, apply the change, wait for
+`kubectl -n node-verifier rollout status daemonset/node-verifier`, and then
+verify the node again as below.
 
 ## Verify a node again
 
@@ -97,8 +98,8 @@ kubectl label node NODE node-verifier/verified-
 
 If something adds the taint back to a node that is still labeled verified (for
 example a node pool update that re-applies its template taints), the verifier
-does not run there and the node stays tainted. Remove the label to release it
-through the check.
+does not run there and the node stays tainted. Remove the label to run the
+check and release the node.
 
 ## Caveats
 
