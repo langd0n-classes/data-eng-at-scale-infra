@@ -162,7 +162,7 @@ data-eng-at-scale-infra/
 │                               LoadBalancer behavior, NetworkPolicy check, min K8s version)
 ├── storage/                    Optional MinIO (S3) and PostgreSQL templates
 ├── monitoring/                 Kafka console, node verifier (startup-taint image-pull
-│                               check), headroom report (requests vs. capacity)
+│                               check), headroom report (requests vs. allocatable)
 └── learning/                   16 step-by-step student guides
 ```
 
@@ -188,7 +188,7 @@ data-eng-at-scale-infra/
 - [Event Generator](event-generator/README.md) — Synthetic data producer
 - [Onboarding](onboarding/README.md) — Namespace, quota, and RBAC setup
 - [Node verifier](monitoring/node-verifier/README.md) — Hold new nodes until they can pull images
-- [Headroom](monitoring/headroom/README.md) — Requests vs. node capacity, fit check
+- [Headroom](monitoring/headroom/README.md) — Requests vs. node allocatable, fit check
 
 ## Contributing
 

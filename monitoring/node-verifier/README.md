@@ -17,9 +17,10 @@ problem on nodes that already have the image cached.
 2. The `node-verifier` DaemonSet tolerates the taint. Its init containers each
    pull one image with `imagePullPolicy: Always` and run a trivial command.
 3. When all init containers succeed, the main container removes the taint and
-   labels the node `node-verifier/verified=true`.
-4. The DaemonSet's node affinity excludes verified nodes, so the controller
-   deletes the pod. A verified node runs no verifier pod.
+   labels the node `node-verifier/verified=true`, in one patch. Other taints
+   stay.
+4. The DaemonSet's node affinity excludes nodes labeled `verified=true`, so the
+   controller deletes the pod. A verified node runs no verifier pod.
 
 If a pull fails, the verifier pod stays in `Init:ErrImagePull` or
 `Init:ImagePullBackOff` and the node keeps the taint. The kubelet retries with
@@ -81,12 +82,23 @@ Edit the init containers in `node-verifier.yaml`. Use one small image per
 registry your workloads pull from. Keep `imagePullPolicy: Always`; without it a
 cached image passes the check.
 
+A change applies to new nodes only. Nodes already labeled verified are not
+checked again. To check one, verify it again as below.
+
 ## Verify a node again
+
+Taint the node first, then remove the label. Removing the label alone runs the
+check but does not keep pods off the node while it runs.
 
 ```bash
 kubectl taint node NODE node-verifier/unverified=:NoSchedule
 kubectl label node NODE node-verifier/verified-
 ```
+
+If something adds the taint back to a node that is still labeled verified (for
+example a node pool update that re-applies its template taints), the verifier
+does not run there and the node stays tainted. Remove the label to release it
+through the check.
 
 ## Caveats
 
@@ -96,6 +108,9 @@ kubectl label node NODE node-verifier/verified-
   `kubectl get ds -A -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.template.spec.tolerations}{"\n"}{end}'`.
 - If the DaemonSet is not deployed, or cannot be scheduled, tainted nodes never
   take pods.
+- The taint keeps out only pods that do not tolerate it. A pod that tolerates
+  all taints, or that sets `spec.nodeName` directly, can still start on an
+  unverified node.
 - The check covers registry pulls only. It does not test other egress, DNS for
   other hosts, or storage attach.
 - The verifier needs `get` and `patch` on nodes. Any pod in the

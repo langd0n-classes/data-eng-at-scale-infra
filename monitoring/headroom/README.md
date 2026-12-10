@@ -1,12 +1,12 @@
 # Headroom
 
-Read-only report of CPU and memory requests against node capacity.
+Read-only report of CPU and memory requests against node allocatable.
 
-The scheduler places pods by their requests, not by live usage. A cluster can
-be mostly idle and still leave a pod `Pending` when no single node has enough
-unrequested CPU or memory. `headroom.py` shows, per node, allocatable
-capacity, requested, and free, then checks whether any schedulable node can
-fit one pod of a given size.
+The scheduler places pods by their requests, not by live usage. A pod can stay
+`Pending` on an idle cluster when no single node has enough unrequested CPU,
+memory, or pod slots. `headroom.py` shows, per node, allocatable, requested,
+and free. It then checks whether any schedulable node has the CPU, memory, and
+one pod slot free for a pod of a given size.
 
 ## Run
 
@@ -32,11 +32,15 @@ nodes and pods in all namespaces.
 - A node is schedulable when it is `Ready`, not cordoned, and has no
   `NoSchedule` or `NoExecute` taint. Tolerations are not checked, so a pod
   that tolerates a node's taint may still fit there.
-- Pod requests follow the scheduler: the larger of the biggest init container
-  and the sum of the app containers, with restartable init containers
-  (sidecars) added, plus `spec.overhead`.
-- Pods in phase `Succeeded` or `Failed` do not count.
-- Node affinity, pod anti-affinity, and topology spread are not checked.
+- Pod requests: the larger of the biggest init container and the sum of the
+  app containers, with restartable init containers (sidecars) added. A
+  pod-level `spec.resources.requests` value replaces that sum. `spec.overhead`
+  is added. CPU rounds up to millicores and memory to bytes.
+- Only pods bound to a listed node and not in phase `Succeeded` or `Failed`
+  count. Namespace totals use the same pods, so they leave out unscheduled
+  pods.
+- Not checked: node affinity, pod anti-affinity, topology spread, extended
+  resources, and resources held by an in-progress in-place resize.
 
 ## Test
 

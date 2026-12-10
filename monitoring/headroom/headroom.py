@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Report CPU and memory requests against node capacity. Read only.
+"""Report CPU and memory requests against node allocatable. Read only.
 
 The scheduler places a pod by its requests, not by live usage. A cluster can be
-idle and still refuse a new pod when no single node has enough unrequested CPU
-or memory. This report shows, per node, allocatable capacity, the sum of pod
-requests, and what is free. It also checks whether any schedulable node can
-fit one pod of a given size (--cpu, --memory).
+idle and still leave a pod Pending when no single node has enough unrequested
+CPU, memory, or pod slots. This report shows, per node, allocatable, the sum
+of pod requests, and what is free. It then checks whether any schedulable node
+can fit one pod of a given size (--cpu, --memory).
 
 Data comes from `kubectl get nodes` and `kubectl get pods -A` as JSON, or from
 saved JSON files (--nodes-json, --pods-json). Needs only the Python 3 standard
@@ -16,61 +16,83 @@ none can, 2 on an error.
 """
 import argparse
 import json
+import re
 import subprocess
 import sys
 from collections import defaultdict
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 
-_SUFFIX = {
-    "n": 1e-9, "u": 1e-6, "m": 1e-3, "k": 1e3, "M": 1e6, "G": 1e9, "T": 1e12,
-    "P": 1e15, "E": 1e18, "Ki": 2 ** 10, "Mi": 2 ** 20, "Gi": 2 ** 30,
-    "Ti": 2 ** 40, "Pi": 2 ** 50, "Ei": 2 ** 60,
-}
+# Kubernetes quantity: a signed decimal number, then an exponent, a binary
+# suffix, or a decimal suffix. "1E" is exa; "1E3" is an exponent.
+_QUANTITY = re.compile(
+    r"^([+-]?(?:\d+\.?\d*|\.\d+))(?:([eE][+-]?\d+)|(Ki|Mi|Gi|Ti|Pi|Ei)|([numkMGTPE]))?$")
+_BINARY = {"Ki": 1, "Mi": 2, "Gi": 3, "Ti": 4, "Pi": 5, "Ei": 6}
+_DECIMAL = {"n": -9, "u": -6, "m": -3, "k": 3, "M": 6, "G": 9, "T": 12, "P": 15, "E": 18}
 GIB = 2 ** 30
+RESOURCES = ("cpu", "memory")
+
+
+class QuantityError(ValueError):
+    pass
 
 
 def parse_quantity(q):
-    """Kubernetes quantity -> float (cores for cpu, bytes for memory)."""
+    """Kubernetes quantity -> exact Decimal (cores for cpu, bytes for memory)."""
     if q is None:
-        return 0.0
+        return Decimal(0)
     s = str(q).strip()
-    if not s:
-        return 0.0
-    if s[-2:] in _SUFFIX:
-        return float(s[:-2]) * _SUFFIX[s[-2:]]
-    if s[-1:] in _SUFFIX:
-        return float(s[:-1]) * _SUFFIX[s[-1:]]
-    return float(s)
+    m = _QUANTITY.match(s)
+    if not m:
+        raise QuantityError(f"not a Kubernetes quantity: {q!r}")
+    number, exp, binary, dec = m.groups()
+    value = Decimal(number)
+    if exp:
+        value = value.scaleb(int(exp[1:]))
+    elif binary:
+        value *= Decimal(1024) ** _BINARY[binary]
+    elif dec:
+        value = value.scaleb(_DECIMAL[dec])
+    return value
+
+
+def to_int(res, value):
+    """Round up as the scheduler does: cpu to millicores, memory to bytes."""
+    if res == "cpu":
+        value *= 1000
+    return int(value.to_integral_value(rounding=ROUND_CEILING))
 
 
 def _request(container, res):
-    return parse_quantity(((container.get("resources") or {}).get("requests") or {}).get(res))
+    return to_int(res, parse_quantity(((container.get("resources") or {}).get("requests") or {}).get(res)))
 
 
 def pod_requests(pod):
-    """Effective request per resource, computed the way the scheduler does.
+    """Effective request per resource (cpu in millicores, memory in bytes).
 
     Init containers run in order. A restartable init container (sidecar,
     restartPolicy Always) keeps running, so it adds to the requests of every
     later container. A regular init container needs its own request plus the
     sidecars started before it. The pod needs the larger of the biggest init
     step and (containers + all sidecars). A pod-level spec.resources.requests
-    raises that value if larger. spec.overhead is added on top.
+    value replaces that result for its resource. spec.overhead is added on top.
     """
     spec = pod.get("spec") or {}
     pod_level = (spec.get("resources") or {}).get("requests") or {}
     out = {}
-    for res in ("cpu", "memory"):
-        regular = sum(_request(c, res) for c in spec.get("containers") or [])
-        sidecars, init_peak = 0.0, 0.0
-        for c in spec.get("initContainers") or []:
-            r = _request(c, res)
-            if c.get("restartPolicy") == "Always":
-                sidecars += r
-            else:
-                init_peak = max(init_peak, r + sidecars)
-        overhead = parse_quantity((spec.get("overhead") or {}).get(res))
-        base = max(init_peak, regular + sidecars, parse_quantity(pod_level.get(res)))
-        out[res] = base + overhead
+    for res in RESOURCES:
+        if res in pod_level:
+            base = to_int(res, parse_quantity(pod_level[res]))
+        else:
+            regular = sum(_request(c, res) for c in spec.get("containers") or [])
+            sidecars, init_peak = 0, 0
+            for c in spec.get("initContainers") or []:
+                r = _request(c, res)
+                if c.get("restartPolicy") == "Always":
+                    sidecars += r
+                else:
+                    init_peak = max(init_peak, r + sidecars)
+            base = max(init_peak, regular + sidecars)
+        out[res] = base + to_int(res, parse_quantity((spec.get("overhead") or {}).get(res)))
     return out
 
 
@@ -85,17 +107,23 @@ def schedulable(node):
 
 
 def summarize(nodes, pods):
-    """Per-node and per-namespace request totals. Finished pods do not count."""
+    """Per-node and per-namespace request totals.
+
+    Counts only pods bound to a listed node and not in phase Succeeded or
+    Failed. Namespace totals use the same pods.
+    """
     rows = {}
     for nd in nodes:
         name = nd["metadata"]["name"]
         alloc = (nd.get("status") or {}).get("allocatable") or {}
         rows[name] = {
             "schedulable": schedulable(nd),
-            "alloc": {r: parse_quantity(alloc.get(r)) for r in ("cpu", "memory", "pods")},
-            "used": {"cpu": 0.0, "memory": 0.0, "pods": 0},
+            "alloc": {"cpu": to_int("cpu", parse_quantity(alloc.get("cpu"))),
+                      "memory": to_int("memory", parse_quantity(alloc.get("memory"))),
+                      "pods": to_int("pods", parse_quantity(alloc.get("pods")))},
+            "used": {"cpu": 0, "memory": 0, "pods": 0},
         }
-    by_ns = defaultdict(lambda: {"cpu": 0.0, "memory": 0.0, "pods": 0})
+    by_ns = defaultdict(lambda: {"cpu": 0, "memory": 0, "pods": 0})
     for p in pods:
         node = (p.get("spec") or {}).get("nodeName")
         if node not in rows or (p.get("status") or {}).get("phase") in ("Succeeded", "Failed"):
@@ -112,7 +140,7 @@ def summarize(nodes, pods):
 
 
 def fits(rows, cpu, memory):
-    """Schedulable nodes that can fit one pod of the given size."""
+    """Schedulable nodes with room for one pod (cpu millicores, memory bytes)."""
     return [n for n, r in rows.items() if r["schedulable"] and r["free"]["cpu"] >= cpu
             and r["free"]["memory"] >= memory and r["free"]["pods"] >= 1]
 
@@ -120,15 +148,15 @@ def fits(rows, cpu, memory):
 def report(rows, by_ns, cpu, memory, top):
     lines = []
     w = max([len(n) for n in rows] + [4])
-    lines.append(f"{'NODE':<{w}}  SCHED  CPU alloc  req   free   MEM(GiB) alloc  req   free   PODS")
+    lines.append(f"{'NODE':<{w}}  SCHED  CPU alloc   req   free   MEM(GiB) alloc   req   free   PODS")
     for name in sorted(rows):
         r = rows[name]
         a, u, f = r["alloc"], r["used"], r["free"]
         lines.append(
-            f"{name:<{w}}  {'yes' if r['schedulable'] else 'no ':<5}  "
-            f"{a['cpu']:9.2f} {u['cpu']:5.2f} {f['cpu']:6.2f}   "
+            f"{name:<{w}}  {'yes' if r['schedulable'] else 'no':<5}  "
+            f"{a['cpu'] / 1000:9.2f} {u['cpu'] / 1000:5.2f} {f['cpu'] / 1000:6.2f}   "
             f"{a['memory'] / GIB:14.1f} {u['memory'] / GIB:5.1f} {f['memory'] / GIB:6.1f}   "
-            f"{int(u['pods'])}/{int(a['pods'])}")
+            f"{u['pods']}/{a['pods']}")
     sched = [r for r in rows.values() if r["schedulable"]]
     for label, group in (("all nodes", list(rows.values())), ("schedulable", sched)):
         ac = sum(r["alloc"]["cpu"] for r in group)
@@ -137,25 +165,30 @@ def report(rows, by_ns, cpu, memory, top):
         um = sum(r["used"]["memory"] for r in group)
         pc = f"{100 * uc / ac:.0f}%" if ac else "-"
         pm = f"{100 * um / am:.0f}%" if am else "-"
-        lines.append(f"total ({label}): cpu {uc:.2f}/{ac:.2f} ({pc}), "
+        lines.append(f"total ({label}): cpu {uc / 1000:.2f}/{ac / 1000:.2f} ({pc}), "
                      f"memory {um / GIB:.1f}/{am / GIB:.1f} GiB ({pm})")
     lines.append("")
-    lines.append(f"top {top} namespaces by cpu requests:")
+    lines.append(f"top {top} namespaces by cpu requests (running and pending pods on listed nodes):")
     for ns, v in sorted(by_ns.items(), key=lambda kv: -kv[1]["cpu"])[:top]:
-        lines.append(f"  {ns:<30} cpu {v['cpu']:6.2f}  memory {v['memory'] / GIB:5.1f} GiB  pods {v['pods']}")
+        lines.append(f"  {ns:<30} cpu {v['cpu'] / 1000:6.2f}  memory {v['memory'] / GIB:5.1f} GiB  pods {v['pods']}")
     lines.append("")
     ok = fits(rows, cpu, memory)
-    want = f"{cpu:.2f} cores and {memory / GIB:.2f} GiB"
+    want = f"{cpu / 1000:.3f} cores, {memory / GIB:.2f} GiB and one pod slot"
     if ok:
-        lines.append(f"fit check: {len(ok)} schedulable node(s) can fit a pod of {want}: {', '.join(sorted(ok))}")
+        lines.append(f"fit check: {len(ok)} schedulable node(s) have {want} free: {', '.join(sorted(ok))}")
     else:
-        lines.append(f"fit check: NO schedulable node can fit a pod of {want}")
+        lines.append(f"fit check: NO schedulable node has {want} free")
     return "\n".join(lines), bool(ok)
 
 
 def kubectl_json(args, kubectl, context):
     cmd = [kubectl] + (["--context", context] if context else []) + args + ["-o", "json"]
     return json.loads(subprocess.run(cmd, check=True, capture_output=True, text=True).stdout)["items"]
+
+
+def load_items(path):
+    with open(path) as f:
+        return json.load(f)["items"]
 
 
 def main(argv=None):
@@ -169,19 +202,17 @@ def main(argv=None):
     ap.add_argument("--pods-json", help="read pods from this file instead of kubectl")
     a = ap.parse_args(argv)
     try:
-        if a.nodes_json:
-            nodes = json.load(open(a.nodes_json))["items"]
-        else:
-            nodes = kubectl_json(["get", "nodes"], a.kubectl, a.context)
-        if a.pods_json:
-            pods = json.load(open(a.pods_json))["items"]
-        else:
-            pods = kubectl_json(["get", "pods", "-A"], a.kubectl, a.context)
-        cpu, memory = parse_quantity(a.cpu), parse_quantity(a.memory)
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as e:
-        print(f"headroom: {e}", file=sys.stderr)
+        cpu = to_int("cpu", parse_quantity(a.cpu))
+        memory = to_int("memory", parse_quantity(a.memory))
+        if cpu < 0 or memory < 0:
+            raise QuantityError("--cpu and --memory must not be negative")
+        nodes = load_items(a.nodes_json) if a.nodes_json else kubectl_json(["get", "nodes"], a.kubectl, a.context)
+        pods = load_items(a.pods_json) if a.pods_json else kubectl_json(["get", "pods", "-A"], a.kubectl, a.context)
+        rows, by_ns = summarize(nodes, pods)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, InvalidOperation,
+            subprocess.CalledProcessError) as e:
+        print(f"headroom: {type(e).__name__}: {e}", file=sys.stderr)
         return 2
-    rows, by_ns = summarize(nodes, pods)
     text, ok = report(rows, by_ns, cpu, memory, a.top)
     print(text)
     return 0 if ok else 1

@@ -13,9 +13,10 @@
 #      with imagePullPolicy Always, so the node must reach that registry, and
 #      runs a trivial command.
 #   3. When every init container has succeeded, the main container removes the
-#      taint and labels the node node-verifier/verified=true.
-#   4. The DaemonSet's node affinity excludes verified nodes, so the DaemonSet
-#      controller then deletes the pod. A verified node runs no verifier pod.
+#      taint and labels the node node-verifier/verified=true, in one patch.
+#   4. The DaemonSet's node affinity excludes nodes labeled verified=true, so
+#      the DaemonSet controller then deletes the pod. A verified node runs no
+#      verifier pod.
 #
 # If a pull fails, the pod stays in Init:ErrImagePull or Init:ImagePullBackOff,
 # the taint stays, and the node takes no ordinary pods. The kubelet retries the
@@ -97,7 +98,8 @@ spec:
             nodeSelectorTerms:
               - matchExpressions:
                   - key: node-verifier/verified
-                    operator: DoesNotExist
+                    operator: NotIn
+                    values: ["true"]
       tolerations:
         - key: node-verifier/unverified
           operator: Exists
@@ -170,20 +172,26 @@ spec:
           args:
             - |
               set -eu
-              # Remove the taint first, then label. If the container stops
-              # between the two steps, the node is untainted but unlabeled,
-              # and the next pod repeats the steps.
-              taints=$(kubectl get node "$NODE_NAME" -o jsonpath='{.spec.taints[*].key}')
-              for key in $taints; do
-                if [ "$key" = "$TAINT_KEY" ]; then
-                  kubectl taint node "$NODE_NAME" "$TAINT_KEY:NoSchedule-"
+              # One patch removes the taint and adds the label, so the node
+              # is never untainted and unlabeled. The resourceVersion makes
+              # the patch fail if the node changed since the read; then the
+              # loop reads it again. Other taints are kept.
+              for attempt in 1 2 3 4 5; do
+                patch=$(kubectl get node "$NODE_NAME" -o json | jq -c \
+                  --arg taint "$TAINT_KEY" --arg label "$VERIFIED_LABEL" '{
+                    metadata: {resourceVersion: .metadata.resourceVersion,
+                               labels: {($label): "true"}},
+                    spec: {taints: [(.spec.taints // [])[] | select(.key != $taint)]}}') || patch=
+                if [ -n "$patch" ] && kubectl patch node "$NODE_NAME" --type=merge -p "$patch"; then
+                  echo "node $NODE_NAME verified"
+                  # The DaemonSet controller deletes this pod because the
+                  # node no longer matches the affinity. Wait for that.
+                  exec sleep 3600
                 fi
+                sleep "$attempt"
               done
-              kubectl label node "$NODE_NAME" "$VERIFIED_LABEL=true" --overwrite
-              echo "node $NODE_NAME verified"
-              # The DaemonSet controller deletes this pod because the node
-              # no longer matches the affinity. Wait for that.
-              exec sleep 3600
+              echo "could not patch node $NODE_NAME" >&2
+              exit 1
           resources: *small
           securityContext: *locked
       volumes:
