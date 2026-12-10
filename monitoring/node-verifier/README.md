@@ -83,7 +83,8 @@ cached image passes the check.
 
 A change applies to new nodes only. Nodes already labeled verified are not
 checked again. To check one with the new list, apply the change and then
-verify the node again as below.
+verify the node again as below. A node that is being verified while the
+change rolls out can pass with either list.
 
 ## Verify a node again
 
@@ -117,8 +118,11 @@ check and release the node.
   unverified node.
 - The check covers registry pulls only. It does not test other egress, DNS for
   other hosts, or storage attach.
-- The verifier needs `get` and `patch` on nodes. Any pod in the
-  `node-verifier` namespace that uses its ServiceAccount can untaint any node.
+- The verifier needs `get` and `patch` on nodes. Only the release container
+  mounts the ServiceAccount token; the probe images get none. Any pod in the
+  `node-verifier` namespace that uses the ServiceAccount can untaint any node.
+- The startup taint key is reserved for this use. The verifier removes the
+  `NoSchedule` taint with that key and keeps taints with other effects.
 
 ## Test with Kind
 

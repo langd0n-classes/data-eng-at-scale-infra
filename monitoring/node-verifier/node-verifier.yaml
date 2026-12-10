@@ -23,9 +23,7 @@
 # pull with backoff, so the node is released if the registry starts to answer.
 #
 # Edit the init containers to match the registries your workloads use.
-# To verify a node again, taint it and remove its label:
-#   kubectl taint node NODE node-verifier/unverified=:NoSchedule
-#   kubectl label node NODE node-verifier/verified-
+# To verify a node again, follow "Verify a node again" in README.md.
 
 ---
 apiVersion: v1
@@ -91,6 +89,9 @@ spec:
         app: node-verifier
     spec:
       serviceAccountName: node-verifier
+      # The probe images get no API credentials. Only the release container
+      # mounts a token (the kube-api-access volume below).
+      automountServiceAccountToken: false
       terminationGracePeriodSeconds: 5
       affinity:
         nodeAffinity:
@@ -150,7 +151,9 @@ spec:
           securityContext: *locked
       containers:
         - name: release
-          image: docker.io/alpine/k8s:1.34.12
+          # alpine/k8s:1.34.12 (multi-arch index), pinned because this
+          # container can patch nodes.
+          image: docker.io/alpine/k8s:1.34.12@sha256:d50424976a0a888d2531f13035dce45c004ec2b6f877f233005ba35c0d61be5d
           imagePullPolicy: IfNotPresent
           env:
             - name: NODE_NAME
@@ -168,6 +171,9 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
           command: ["/bin/sh", "-c"]
           args:
             - |
@@ -175,13 +181,15 @@ spec:
               # One patch removes the taint and adds the label, so the node
               # is never untainted and unlabeled. The resourceVersion makes
               # the patch fail if the node changed since the read; then the
-              # loop reads it again. Other taints are kept.
+              # loop reads it again. Only the NoSchedule taint with this key
+              # is removed; other taints are kept.
               for attempt in 1 2 3 4 5; do
                 patch=$(kubectl get node "$NODE_NAME" -o json | jq -c \
                   --arg taint "$TAINT_KEY" --arg label "$VERIFIED_LABEL" '{
                     metadata: {resourceVersion: .metadata.resourceVersion,
                                labels: {($label): "true"}},
-                    spec: {taints: [(.spec.taints // [])[] | select(.key != $taint)]}}') || patch=
+                    spec: {taints: [(.spec.taints // [])[]
+                      | select((.key == $taint and .effect == "NoSchedule") | not)]}}') || patch=
                 if [ -n "$patch" ] && kubectl patch node "$NODE_NAME" --type=merge -p "$patch"; then
                   echo "node $NODE_NAME verified"
                   # The DaemonSet controller deletes this pod because the
@@ -197,3 +205,20 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        # The same token, CA and namespace files that automounting provides.
+        - name: kube-api-access
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3607
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace

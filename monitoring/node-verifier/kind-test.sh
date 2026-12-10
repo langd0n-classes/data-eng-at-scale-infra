@@ -26,6 +26,8 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 # Taints as key:effect lines. A failed read stops the script (set -e).
 taints_of() { k get node "$1" -o jsonpath='{range .spec.taints[*]}{.key}:{.effect}{"\n"}{end}'; }
 has_taint() { grep -qx "$2" <<<"$1"; }
+# Names of pods with label app=$1 on node $2. A failed read stops the script.
+pods_on() { k -n node-verifier get pods -l "app=$1" --field-selector "spec.nodeName=$2" -o name; }
 
 clusters=$(kind get clusters 2>/dev/null) || fail "kind get clusters failed"
 if grep -qx "$NAME" <<<"$clusters"; then
@@ -48,6 +50,7 @@ nodes:
           taints:
             - {key: $TAINT, effect: NoSchedule}
             - {key: $KEEP, effect: PreferNoSchedule}
+            - {key: $TAINT, effect: PreferNoSchedule}
   - role: worker
     labels: {test-role: fail}
     kubeadmConfigPatches:
@@ -108,20 +111,21 @@ done
 t=$(taints_of "$PASS_NODE")
 has_taint "$t" "$TAINT:NoSchedule" && fail "pass node still has the taint"
 has_taint "$t" "$KEEP:PreferNoSchedule" || fail "pass node lost its other taint"
-echo "ok: pass node labeled and untainted; other taint kept"
+has_taint "$t" "$TAINT:PreferNoSchedule" || fail "pass node lost the same-key PreferNoSchedule taint"
+echo "ok: pass node labeled and untainted; other taints kept"
 
 echo "waiting for the verifier pod on the pass node to be removed"
 for _ in $(seq 1 24); do
-  n=$(k -n node-verifier get pods -l app=node-verifier --field-selector "spec.nodeName=$PASS_NODE" --no-headers 2>/dev/null | wc -l)
-  [ "$n" -eq 0 ] && break
+  left=$(pods_on node-verifier "$PASS_NODE")
+  [ -z "$left" ] && break
   sleep 5
 done
-[ "$n" -eq 0 ] || fail "verifier pod still on pass node"
+[ -z "$left" ] || fail "verifier pod still on pass node"
 echo "ok: no verifier pod left on the pass node"
 
 echo "checking the fail node"
-[ "$(k -n node-verifier get pods -l app=node-verifier --field-selector "spec.nodeName=$FAIL_NODE" --no-headers 2>/dev/null | wc -l)" -eq 0 ] \
-  || fail "the real verifier ran on the fail node"
+on_fail=$(pods_on node-verifier "$FAIL_NODE")
+[ -z "$on_fail" ] || fail "the real verifier ran on the fail node"
 reason=
 for _ in $(seq 1 24); do
   reason=$(k -n node-verifier get pods -l app=node-verifier-blocked \
@@ -152,8 +156,8 @@ for _ in $(seq 1 12); do
   [ -n "$msg" ] && break
   sleep 5
 done
-[ -z "$(k get pod probe-fail -o jsonpath='{.spec.nodeName}')" ] \
-  || fail "probe pod was bound to the fail node"
+bound=$(k get pod probe-fail -o jsonpath='{.spec.nodeName}')
+[ -z "$bound" ] || fail "probe pod was bound to $bound"
 grep -q "untolerated taint" <<<"$msg" || fail "no FailedScheduling event for a taint: '$msg'"
 # Control: the same pod with a toleration for the verifier taint is bound to
 # the fail node, so that taint alone kept the first probe off.
