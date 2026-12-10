@@ -1,0 +1,117 @@
+# Node verifier
+
+Holds a new node out of scheduling until it has pulled an image from each
+registry your workloads use. Plain Kubernetes: a startup taint, a DaemonSet,
+and RBAC to patch nodes.
+
+A node can be `Ready` and still fail every pull from one registry, for example
+when the registry refuses the node's IP address. Readiness does not test
+registry access, so the scheduler places pods there and they sit in
+`ImagePullBackOff`. A digest-pinned image with `IfNotPresent` can hide the
+problem on nodes that already have the image cached.
+
+## How it works
+
+1. A new node joins with the taint `node-verifier/unverified:NoSchedule`.
+   Ordinary pods are not scheduled there.
+2. The `node-verifier` DaemonSet tolerates the taint. Its init containers each
+   pull one image with `imagePullPolicy: Always` and run a trivial command.
+3. When all init containers succeed, the main container removes the taint and
+   labels the node `node-verifier/verified=true`.
+4. The DaemonSet's node affinity excludes verified nodes, so the controller
+   deletes the pod. A verified node runs no verifier pod.
+
+If a pull fails, the verifier pod stays in `Init:ErrImagePull` or
+`Init:ImagePullBackOff` and the node keeps the taint. The kubelet retries with
+backoff, so the node is released if the registry starts to answer.
+
+## Install
+
+```bash
+kubectl apply -f monitoring/node-verifier/node-verifier.yaml
+```
+
+Mark the nodes you already trust, so the DaemonSet does not run on them:
+
+```bash
+kubectl label node --all node-verifier/verified=true
+```
+
+Then make new nodes join with the taint. Without the taint the verifier still
+runs and labels the node, but it does not hold pods off the node.
+
+### Add the startup taint at node creation
+
+The taint must be on the node when it registers. Adding it later leaves a
+window where pods can be scheduled.
+
+kubeadm (`JoinConfiguration`):
+
+```yaml
+nodeRegistration:
+  taints:
+    - key: node-verifier/unverified
+      effect: NoSchedule
+```
+
+kubelet flag: `--register-with-taints=node-verifier/unverified=:NoSchedule`
+
+Kind: put the `JoinConfiguration` above in a worker's `kubeadmConfigPatches`
+(see `kind-test.sh`).
+
+Managed node pools: most providers let a node pool template set initial
+taints and labels. Set the taint there. Check that the provider does not
+re-apply template taints to existing nodes on update, or the verifier will
+run again on every node.
+
+## Check status
+
+```bash
+# Nodes still waiting, and their verifier pods
+kubectl get nodes -l '!node-verifier/verified'
+kubectl get pods -n node-verifier -o wide
+
+# Which registry failed
+kubectl describe pod -n node-verifier POD
+```
+
+## Change the registry list
+
+Edit the init containers in `node-verifier.yaml`. Use one small image per
+registry your workloads pull from. Keep `imagePullPolicy: Always`; without it a
+cached image passes the check.
+
+## Verify a node again
+
+```bash
+kubectl taint node NODE node-verifier/unverified=:NoSchedule
+kubectl label node NODE node-verifier/verified-
+```
+
+## Caveats
+
+- DaemonSets that every node needs (CNI, kube-proxy, CSI, log agents) must
+  tolerate the taint. Most system DaemonSets tolerate all taints
+  (`operator: Exists`); check yours with
+  `kubectl get ds -A -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.template.spec.tolerations}{"\n"}{end}'`.
+- If the DaemonSet is not deployed, or cannot be scheduled, tainted nodes never
+  take pods.
+- The check covers registry pulls only. It does not test other egress, DNS for
+  other hosts, or storage attach.
+- The verifier needs `get` and `patch` on nodes. Any pod in the
+  `node-verifier` namespace that uses its ServiceAccount can untaint any node.
+
+## Test with Kind
+
+`kind-test.sh` creates a three-node Kind cluster with two tainted workers. One
+worker gets an extra init container with an image that cannot be pulled. The
+script checks that the good worker is released and the other one stays
+tainted, then deletes the cluster.
+
+```bash
+./monitoring/node-verifier/kind-test.sh            # docker
+KIND_EXPERIMENTAL_PROVIDER=podman ./monitoring/node-verifier/kind-test.sh
+```
+
+Needs `kind`, `kubectl`, `python3`, and network access to the registries in
+the manifest.

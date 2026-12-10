@@ -1,0 +1,191 @@
+# Node verifier: check that a new node can pull images before it takes pods.
+#
+# Why: a node can be Ready (kubelet, runtime and network healthy) and still be
+# unable to pull from some registries, for example when a registry refuses the
+# node's public IP. Pods scheduled there sit in ImagePullBackOff. Kubernetes
+# readiness does not test registry access.
+#
+# How (startup-taint pattern):
+#   1. New nodes join with the taint node-verifier/unverified:NoSchedule.
+#      Ordinary pods cannot be scheduled there. See README.md for how to add the
+#      taint at node creation.
+#   2. This DaemonSet tolerates that taint. Each init container pulls one image
+#      with imagePullPolicy Always, so the node must reach that registry, and
+#      runs a trivial command.
+#   3. When every init container has succeeded, the main container removes the
+#      taint and labels the node node-verifier/verified=true.
+#   4. The DaemonSet's node affinity excludes verified nodes, so the DaemonSet
+#      controller then deletes the pod. A verified node runs no verifier pod.
+#
+# If a pull fails, the pod stays in Init:ErrImagePull or Init:ImagePullBackOff,
+# the taint stays, and the node takes no ordinary pods. The kubelet retries the
+# pull with backoff, so the node is released if the registry starts to answer.
+#
+# Edit the init containers to match the registries your workloads use.
+# To verify a node again, taint it and remove its label:
+#   kubectl taint node NODE node-verifier/unverified=:NoSchedule
+#   kubectl label node NODE node-verifier/verified-
+
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: node-verifier
+  labels:
+    app: node-verifier
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: node-verifier
+  namespace: node-verifier
+  labels:
+    app: node-verifier
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: node-verifier
+  labels:
+    app: node-verifier
+rules:
+  # get: read the node's taints. patch: remove the taint and add the label.
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "patch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: node-verifier
+  labels:
+    app: node-verifier
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: node-verifier
+subjects:
+  - kind: ServiceAccount
+    name: node-verifier
+    namespace: node-verifier
+
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-verifier
+  namespace: node-verifier
+  labels:
+    app: node-verifier
+spec:
+  selector:
+    matchLabels:
+      app: node-verifier
+  template:
+    metadata:
+      labels:
+        app: node-verifier
+    spec:
+      serviceAccountName: node-verifier
+      terminationGracePeriodSeconds: 5
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node-verifier/verified
+                    operator: DoesNotExist
+      tolerations:
+        - key: node-verifier/unverified
+          operator: Exists
+          effect: NoSchedule
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      # One init container per registry. Each must pull (imagePullPolicy
+      # Always) and exit 0. Use small, public images.
+      initContainers:
+        - name: registry-k8s-io
+          image: registry.k8s.io/kubectl:v1.34.6
+          imagePullPolicy: Always
+          args: ["version", "--client"]
+          resources: &small
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          securityContext: &locked
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+        - name: cgr-dev
+          image: cgr.dev/chainguard/busybox:latest
+          imagePullPolicy: Always
+          command: ["true"]
+          resources: *small
+          securityContext: *locked
+        - name: quay-io
+          image: quay.io/prometheus/busybox:latest
+          imagePullPolicy: Always
+          command: ["true"]
+          resources: *small
+          securityContext: *locked
+        - name: ghcr-io
+          image: ghcr.io/containerd/busybox:1.36
+          imagePullPolicy: Always
+          command: ["true"]
+          resources: *small
+          securityContext: *locked
+        - name: docker-io
+          image: docker.io/library/busybox:1.36
+          imagePullPolicy: Always
+          command: ["true"]
+          resources: *small
+          securityContext: *locked
+      containers:
+        - name: release
+          image: docker.io/alpine/k8s:1.34.12
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: TAINT_KEY
+              value: node-verifier/unverified
+            - name: VERIFIED_LABEL
+              value: node-verifier/verified
+            # kubectl writes a cache under $HOME; the root filesystem is
+            # read-only.
+            - name: HOME
+              value: /tmp
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              # Remove the taint first, then label. If the container stops
+              # between the two steps, the node is untainted but unlabeled,
+              # and the next pod repeats the steps.
+              taints=$(kubectl get node "$NODE_NAME" -o jsonpath='{.spec.taints[*].key}')
+              for key in $taints; do
+                if [ "$key" = "$TAINT_KEY" ]; then
+                  kubectl taint node "$NODE_NAME" "$TAINT_KEY:NoSchedule-"
+                fi
+              done
+              kubectl label node "$NODE_NAME" "$VERIFIED_LABEL=true" --overwrite
+              echo "node $NODE_NAME verified"
+              # The DaemonSet controller deletes this pod because the node
+              # no longer matches the affinity. Wait for that.
+              exec sleep 3600
+          resources: *small
+          securityContext: *locked
+      volumes:
+        - name: tmp
+          emptyDir: {}
