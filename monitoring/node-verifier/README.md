@@ -82,8 +82,7 @@ registry your workloads pull from. Keep `imagePullPolicy: Always`; without it a
 cached image passes the check.
 
 A change applies to new nodes only. Nodes already labeled verified are not
-checked again. To check one, apply the change, wait for
-`kubectl -n node-verifier rollout status daemonset/node-verifier`, and then
+checked again. To check one with the new list, apply the change and then
 verify the node again as below.
 
 ## Verify a node again
@@ -93,6 +92,9 @@ check but does not keep pods off the node while it runs.
 
 ```bash
 kubectl taint node NODE node-verifier/unverified=:NoSchedule
+# No verifier pod may be left on the node. An old one could release the node
+# with the old registry list. Wait until this prints nothing:
+kubectl -n node-verifier get pods --field-selector spec.nodeName=NODE --no-headers
 kubectl label node NODE node-verifier/verified-
 ```
 

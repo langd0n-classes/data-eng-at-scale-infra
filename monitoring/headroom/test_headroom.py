@@ -141,6 +141,7 @@ class Cli(unittest.TestCase):
 
     def test_bad_request_is_error(self):
         for args in (["--cpu=-1"], ["--cpu=-0.0001"], ["--cpu", "1e30"], ["--cpu", "1e999999"],
+                     ["--cpu=9223372036854776"],
                      ["--memory", "nan"], ["--cpu", "lots"]):
             rc, _, err = self.run_cli([node("a")], [], *args)
             self.assertEqual(rc, 2, args)

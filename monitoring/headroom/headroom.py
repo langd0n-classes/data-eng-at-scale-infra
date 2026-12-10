@@ -67,6 +67,8 @@ def to_int(res, value):
     """Round up as the scheduler does: cpu to millicores, memory to bytes."""
     if res == "cpu":
         value *= 1000
+    if value > _MAX:
+        raise QuantityError(f"{res} quantity out of range")
     return int(value.to_integral_value(rounding=ROUND_CEILING))
 
 
